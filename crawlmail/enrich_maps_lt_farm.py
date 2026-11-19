@@ -48,7 +48,12 @@ if hasattr(sys.stderr, "reconfigure"):
 # ----------------------------------------------------------------------
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-DEFAULT_INPUT_CSV = ROOT_DIR / "LT_FARM_WEBD_0RAW.csv"
+DEFAULT_INPUT_CSV = ROOT_DIR / "LT_FARM_INLT_2COL.csv"
+if not DEFAULT_INPUT_CSV.exists():
+    DEFAULT_INPUT_CSV = ROOT_DIR / "LT_FARM_LTOR_2COL.csv"
+if not DEFAULT_INPUT_CSV.exists():
+    DEFAULT_INPUT_CSV = ROOT_DIR / "LT_FARM_WEBD_0RAW.csv"
+
 OUTPUT_1ENR_PATH = ROOT_DIR / "LT_FARM_GMAP_1ENR.csv"
 OUTPUT_1ENR_CSDL = ROOT_DIR / "csdl_mlt" / "LT_FARM_GMAP_1ENR.csv"
 OUTPUT_2COL_PATH = ROOT_DIR / "LT_FARM_GMAP_2COL.csv"
@@ -79,6 +84,7 @@ INVALID_EXTS = ('.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.css', '.js',
 BLACKLIST_DOMAINS = [
     'facebook.com', 'instagram.com', 'linkedin.com', 'youtube.com', 'twitter.com', 'x.com',
     'google.com', 'maps.google.com', 'yellowpages', 'proff.no', 'brreg.no',
+    'litorg.cc', 'litorg.com',
     'statyba.lt', 'info.lt', 'visalietuva.lt', 'imones.lt', 'rekvizitai.vz.lt', 'rekvizitai.lt',
     'b2lithuania.com', 'cvbankas.lt', 'cvonline.lt', 'wikipedia.org', 'delfi.lt', '15min.lt', 'lrt.lt',
     'okredo.com', 'scamvn.com', 'sentry.io', 'wixpress.com', 'scoris.lt', 'infoin.lt', 'cr.lt',
@@ -284,6 +290,10 @@ def clean_email(email):
         if re.match(r'^20[a-zA-Z]', em):
             em = em[2:]
     em = em.lower()
+    if any(em.endswith(ext) or ext in em for ext in INVALID_EXTS):
+        return ""
+    if any(x in em for x in ['@2x', '@3x', '@4x']):
+        return ""
     if not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,10}$', em):
         return ""
     user, domain = em.split('@', 1)
@@ -519,7 +529,7 @@ def save_and_reorder(df):
     has_em = df_out[df_out[email_col] != ''].copy()
     no_em = df_out[df_out[email_col] == ''].copy()
     df_sorted = pd.concat([has_em, no_em], ignore_index=True)
-    df_sorted['No.'] = range(1, len(df_sorted) + 1)
+    df_sorted['No.'] = list(range(1, len(df_sorted) + 1))
 
     # 1. Xuất file thô hoàn thiện 1ENR
     df_sorted.to_csv(OUTPUT_1ENR_PATH, index=False, encoding='utf-8-sig')
@@ -544,9 +554,10 @@ def save_and_reorder(df):
             loc = str(r.get('Location', '') or r.get('Municipality', '') or r.get('Thanh pho', '')).strip()
             addr_val = f"{loc}, Lithuania" if loc else "Lithuania"
 
-        wage_val = str(r.get('Average_Wage', '') or r.get('avg_wage', '') or r.get('Lương', '')).strip()
-        founded_val = str(r.get('Fin_Year', '') or r.get('fin_year', '') or r.get('Ngày đăng', '')).strip()
-        cat_val = str(r.get('Sub_Industry', '') or r.get('Category', '') or r.get('sub_industry', '')).strip()
+        wage_val = str(r.get('Lương', '') or r.get('Average_Wage', '') or r.get('avg_wage', '')).strip()
+        founded_val = str(r.get('Ngày đăng', '') or r.get('Fin_Year', '') or r.get('fin_year', '')).strip()
+        deadline_val = str(r.get('Hạn tuyển', '') or r.get('Municipality', '') or r.get('Thanh pho', '')).strip()
+        cat_val = str(r.get('Category', '') or r.get('Sub_Industry', '') or r.get('sub_industry', '')).strip()
         if not cat_val:
             cat_val = 'Agriculture & Farming'
 
@@ -562,7 +573,7 @@ def save_and_reorder(df):
             'Địa chỉ': addr_val,
             'Lương': wage_val,
             'Ngày đăng': founded_val,
-            'Hạn tuyển': '',
+            'Hạn tuyển': deadline_val,
             'Check gửi': 'Chưa gửi',
             'Last Subject': '',
             'Last Body HTML': '',
@@ -612,17 +623,25 @@ async def run_enrichment(input_csv=None, headless=False, limit=None, start_idx=0
         print(f"[ERROR] Target file '{target_input}' not found!")
         return
 
-    # Check if 1ENR already exists for resume, otherwise read input
-    target_read_path = OUTPUT_1ENR_PATH if OUTPUT_1ENR_PATH.exists() else target_input
+    # Check if 1ENR already exists and is from the same or larger dataset for resume, otherwise read input
+    target_read_path = target_input
+    if OUTPUT_1ENR_PATH.exists():
+        try:
+            df_enr = pd.read_csv(OUTPUT_1ENR_PATH, encoding='utf-8-sig', dtype=str)
+            df_in = pd.read_csv(target_input, encoding='utf-8-sig', dtype=str)
+            if len(df_enr) >= len(df_in):
+                target_read_path = OUTPUT_1ENR_PATH
+        except Exception:
+            pass
     print(f"[*] Reading source dataset from: {target_read_path.name}")
     df = pd.read_csv(target_read_path, encoding='utf-8-sig', dtype=str).fillna('')
 
     # Ensure common column names
-    name_col = 'Company_Name' if 'Company_Name' in df.columns else ('Cong ty' if 'Cong ty' in df.columns else 'Công ty')
-    phone_col = 'Phone' if 'Phone' in df.columns else ('SDT' if 'SDT' in df.columns else 'SĐT')
+    name_col = 'Công ty' if 'Công ty' in df.columns else ('Company_Name' if 'Company_Name' in df.columns else 'Name')
+    phone_col = 'SĐT' if 'SĐT' in df.columns else ('Phone' if 'Phone' in df.columns else 'phone')
     email_col = 'Email' if 'Email' in df.columns else 'email'
-    web_col = 'Website' if 'Website' in df.columns else ('Liên Hệ' if 'Liên Hệ' in df.columns else 'website')
-    loc_col = 'Location' if 'Location' in df.columns else ('Thanh pho' if 'Thanh pho' in df.columns else 'Địa chỉ')
+    web_col = 'Liên Hệ' if 'Liên Hệ' in df.columns else ('Website' if 'Website' in df.columns else 'website')
+    loc_col = 'Địa chỉ' if 'Địa chỉ' in df.columns else ('Location' if 'Location' in df.columns else 'Address')
     code_col = 'Company_Code' if 'Company_Code' in df.columns else ''
 
     for col in [web_col, email_col, phone_col]:
@@ -786,8 +805,8 @@ async def run_enrichment(input_csv=None, headless=False, limit=None, start_idx=0
                 continue
 
             # Construct Maps Query
-            loc_term = loc if loc else "Lietuva"
-            query = f"{comp} {loc_term} Lietuva".strip()
+            loc_clean = loc.replace(', Lithuania', '').replace(', Lietuva', '').strip() if loc else ""
+            query = f"{comp} {loc_clean} Lietuva".strip() if loc_clean else f"{comp} Lietuva"
             search_url = f"https://www.google.com/maps/search/{urllib.parse.quote_plus(query)}"
 
             web_url = None
