@@ -72,7 +72,7 @@ OUTPUT_2COL_PATH = ROOT_DIR / COLDMAIL_FILENAME
 OUTPUT_READY_PATH = ROOT_DIR / EMAILS_READY_FILENAME
 
 BASE_CATALOG_URL = "https://nailsfeed.com/salones-cerca"
-MAX_CATALOG_PAGES_ESTIMATE = 530
+MAX_CATALOG_PAGES_ESTIMATE = 541
 
 PERMANENT_BLACKLIST_COMPANIES = (
     "scandi standard",
@@ -341,15 +341,17 @@ def parse_catalog_page(page_num: int) -> list[dict]:
         return []
 
 
-def harvest_all_catalog_urls(max_pages: int = MAX_CATALOG_PAGES_ESTIMATE, workers: int = 15) -> list[dict]:
+def harvest_all_catalog_urls(max_pages: int = MAX_CATALOG_PAGES_ESTIMATE, workers: int = 25, force: bool = False) -> list[dict]:
     """Harvest all profile URLs across all catalog pages with multi-threading and checkpointing."""
-    if URLS_CACHE_FILE.exists():
+    if not force and URLS_CACHE_FILE.exists():
         try:
             with open(URLS_CACHE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if data and isinstance(data, list):
+            if data and isinstance(data, list) and len(data) >= 10000:
                 print(f"[*] Loaded {len(data):,} salon profile URLs from cache ({URLS_CACHE_FILE.name}).")
                 return data
+            elif data and isinstance(data, list):
+                print(f"[*] Cache file contains only {len(data):,} URLs (< 10,000). Re-harvesting full catalog (541 pages)...")
         except Exception:
             pass
 
@@ -670,6 +672,7 @@ def run_pipeline(
     workers: int = 12,
     skip_fb: bool = False,
     reset_cache: bool = False,
+    force_harvest: bool = False,
 ) -> None:
     """Run full scraping and enrichment pipeline for nailsfeed.com."""
     print("=" * 80)
@@ -688,7 +691,7 @@ def run_pipeline(
             URLS_CACHE_FILE.unlink()
 
     # Step 1: Harvest all profile URLs
-    salons_to_scrape = harvest_all_catalog_urls(max_pages=max_pages, workers=workers)
+    salons_to_scrape = harvest_all_catalog_urls(max_pages=max_pages, workers=25, force=force_harvest)
     if limit:
         salons_to_scrape = salons_to_scrape[:limit]
 
@@ -761,6 +764,7 @@ def main() -> None:
     parser.add_argument("--max-pages", type=int, default=MAX_CATALOG_PAGES_ESTIMATE, help="Max catalog pages to harvest (default: 530)")
     parser.add_argument("--workers", type=int, default=12, help="Concurrent worker threads (default: 12)")
     parser.add_argument("--skip-fb", action="store_true", help="Skip heavy Facebook Playwright bio crawler")
+    parser.add_argument("--force-harvest", action="store_true", help="Force re-harvesting all catalog pages from nailsfeed.com")
     parser.add_argument("--reset-cache", action="store_true", help="Reset checkpoint and URL caches")
     parser.add_argument("--export-only", action="store_true", help="Re-export files from cache without scraping")
     args = parser.parse_args()
@@ -780,6 +784,7 @@ def main() -> None:
         workers=args.workers,
         skip_fb=args.skip_fb,
         reset_cache=args.reset_cache,
+        force_harvest=args.force_harvest,
     )
 
 
