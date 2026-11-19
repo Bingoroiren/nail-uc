@@ -762,13 +762,14 @@ def export_and_sync_all_files(df: pd.DataFrame) -> int:
     return len(has_em)
 
 
-def load_clean_dataframe() -> pd.DataFrame:
+def load_clean_dataframe(custom_input: Path | str | None = None) -> pd.DataFrame:
     """Load input CSV, ensure enrichment columns, and drop blacklisted companies."""
-    target_path = INPUT_CSV_PATH
+    target_path = Path(custom_input) if custom_input else INPUT_CSV_PATH
     if not target_path.exists():
         fallback_paths = [
-            ROOT_DIR / "csdl_mlt" / "LT_FORE_LTOR_0RAW.csv",
             ROOT_DIR / "LT_FORE_LTOR_2COL.csv",
+            ROOT_DIR / "csdl_mlt" / "LT_FORE_LTOR_0RAW.csv",
+            ROOT_DIR / "csdl_mlt" / "LT_FORE_LTOR_2COL.csv",
         ]
         for fb in fallback_paths:
             if fb.exists():
@@ -782,17 +783,42 @@ def load_clean_dataframe() -> pd.DataFrame:
         df = df[~df["Công ty"].apply(is_blacklisted_company)].reset_index(drop=True)
         df.rename(columns={"Công ty": "Cong ty"}, inplace=True)
 
+    if "Company_Code" not in df.columns:
+        df["Company_Code"] = ""
+    for idx in range(len(df)):
+        if not clean_text(df.at[idx, "Company_Code"]):
+            lien_he = str(df.at[idx, "Liên Hệ"] or df.at[idx, "Detail_URL"] or "")
+            m_code = re.search(r"/company/(\d+)/", lien_he)
+            if m_code:
+                df.at[idx, "Company_Code"] = m_code.group(1)
+
+    if "City" not in df.columns:
+        df["City"] = ""
+        for idx in range(len(df)):
+            addr = str(df.at[idx, "Địa chỉ"] or df.at[idx, "Dia chi"] or "")
+            if addr:
+                df.at[idx, "City"] = addr.split(",")[0].replace("Lithuania", "").strip()
+
     for col in ("Website", "Email", "SDT", "Nguoi_Quan_Ly", "Chuc_Danh", "Dia_Chi"):
         if col not in df.columns:
             df[col] = ""
     return df
 
 
-def run_enrichment(limit: int | None = None, workers: int = 6, retry_empty: bool = False) -> None:
+def run_enrichment(
+    limit: int | None = None,
+    workers: int = 6,
+    retry_empty: bool = False,
+    input_file: Path | str | None = None,
+) -> None:
     """Execute concurrent info.lt enrichment with proxy rotation and atomic checkpoints."""
+    target_in = Path(input_file) if input_file else INPUT_CSV_PATH
+    if not target_in.exists() and (ROOT_DIR / "LT_FORE_LTOR_2COL.csv").exists():
+        target_in = ROOT_DIR / "LT_FORE_LTOR_2COL.csv"
+
     print("=" * 80)
     print("🌲  DATA ENRICHMENT - LITHUANIAN FORESTRY & LOGGING VIA INFO.LT (NACE 02)")
-    print(f"  Input CSV   : {INPUT_CSV_PATH.name}")
+    print(f"  Input CSV   : {target_in.name}")
     print(f"  Master 1ENR : {OUTPUT_1ENR_PATH.name}")
     print(f"  ColdMail    : {OUTPUT_2COL_PATH.name}")
     print(f"  Ready Only  : {OUTPUT_READY_PATH.name}")
@@ -801,11 +827,11 @@ def run_enrichment(limit: int | None = None, workers: int = 6, retry_empty: bool
         print(f"  Limit       : {limit} companies")
     print("=" * 80)
 
-    if not INPUT_CSV_PATH.exists() and not (ROOT_DIR / "LT_FORE_LTOR_2COL.csv").exists():
-        print(f"[ERROR] Input file not found: {INPUT_CSV_PATH}")
+    if not target_in.exists():
+        print(f"[ERROR] Input file not found: {target_in}")
         return
 
-    df = load_clean_dataframe()
+    df = load_clean_dataframe(target_in)
     cache: dict[str, dict] = {}
     if CACHE_FILE.exists():
         try:
@@ -938,7 +964,8 @@ def run_enrichment(limit: int | None = None, workers: int = 6, retry_empty: bool
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Enrich LT_FORE_LTOR_0RAW.csv via info.lt")
+    parser = argparse.ArgumentParser(description="Enrich LT_FORE_LTOR_0RAW.csv or LT_FORE_LTOR_2COL.csv via info.lt")
+    parser.add_argument("--input-file", type=str, default=None, help="Custom input CSV path (default: auto-detects LT_FORE_LTOR_0RAW or 2COL)")
     parser.add_argument("--limit", type=int, default=None, help="Max companies to enrich in this run")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent worker threads (1-12, default: 6)")
     parser.add_argument("--retry-empty", action="store_true", help="Re-check previously cached companies with empty Email")
@@ -949,22 +976,26 @@ def main() -> None:
     PROXY_POOL.enabled = not args.no_proxy
 
     if args.re_export:
-        if INPUT_CSV_PATH.exists():
-            df = load_clean_dataframe()
-            if CACHE_FILE.exists():
-                with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                    cache = json.load(f)
-                for idx, row in df.iterrows():
-                    key = clean_text(row.get("Company_Code", "")) or clean_text(row.get("Cong ty", ""))
-                    if key in cache:
-                        apply_cache_record(df, idx, cache[key])
-                    elif clean_text(row.get("Cong ty", "")).lower() in cache:
-                        apply_cache_record(df, idx, cache[clean_text(row.get("Cong ty", "")).lower()])
-            cnt = export_and_sync_all_files(df)
-            print(f"[+] Re-exported cleanly from cache. Valid emails: {cnt:,}")
+        df = load_clean_dataframe(args.input_file)
+        if CACHE_FILE.exists():
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            for idx, row in df.iterrows():
+                key = clean_text(row.get("Company_Code", "")) or clean_text(row.get("Cong ty", ""))
+                if key in cache:
+                    apply_cache_record(df, idx, cache[key])
+                elif clean_text(row.get("Cong ty", "")).lower() in cache:
+                    apply_cache_record(df, idx, cache[clean_text(row.get("Cong ty", "")).lower()])
+        cnt = export_and_sync_all_files(df)
+        print(f"[+] Re-exported cleanly from cache. Valid emails: {cnt:,}")
         return
 
-    run_enrichment(limit=args.limit, workers=args.workers, retry_empty=args.retry_empty)
+    run_enrichment(
+        limit=args.limit,
+        workers=args.workers,
+        retry_empty=args.retry_empty,
+        input_file=args.input_file,
+    )
 
 
 if __name__ == "__main__":
