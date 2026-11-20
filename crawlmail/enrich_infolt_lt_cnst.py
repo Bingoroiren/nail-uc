@@ -421,28 +421,67 @@ def is_clean_business_website(url_str: str) -> bool:
     return bool(low and not any(bad in low for bad in SOCIAL_OR_DIRECTORY_DOMAINS))
 
 
+class RateLimitController:
+    """Coordinates global backoff across all worker threads when HTTP 429 occurs."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cool_down_until = 0.0
+
+    def wait_if_cooling(self):
+        with self.lock:
+            remaining = self.cool_down_until - time.time()
+        if remaining > 0:
+            time.sleep(remaining + 0.5)
+
+    def trigger_cooldown(self, wait_seconds: float = 35.0):
+        with self.lock:
+            now = time.time()
+            if now >= self.cool_down_until:
+                self.cool_down_until = now + wait_seconds
+                print(f"\n[!] info.lt yeu cau gian cach (HTTP 429). Tam dung nghi {int(wait_seconds)}s de he thong tu dong ha nhiet...", flush=True)
+
+
+RATE_LIMITER = RateLimitController()
+
+
 def fetch_infolt_html(url: str, max_retries: int = 4) -> str | None:
-    """Fetch HTML from info.lt using pre-validated proxies with direct fallback."""
+    """Fetch HTML from info.lt using pre-validated proxies with direct fallback and 429 cooling."""
+    RATE_LIMITER.wait_if_cooling()
+
     for _ in range(max_retries):
+        RATE_LIMITER.wait_if_cooling()
         p = PROXY_POOL.get_proxy()
         proxies = {"http": f"http://{p}", "https": f"http://{p}"} if p else None
         try:
             r = requests.get(url, proxies=proxies, impersonate="chrome120", timeout=6.0)
             if r.status_code == 200 and len(r.text) > 800:
                 return r.text
-            if r.status_code in (403, 429) and p:
+            if r.status_code == 429:
+                if p:
+                    PROXY_POOL.remove_proxy(p)
+                else:
+                    RATE_LIMITER.trigger_cooldown(35.0)
+                    RATE_LIMITER.wait_if_cooling()
+            elif r.status_code == 403 and p:
                 PROXY_POOL.remove_proxy(p)
         except Exception:
             if p:
                 PROXY_POOL.remove_proxy(p)
 
     # Direct fallback without proxy
-    try:
-        r = requests.get(url, impersonate="chrome120", timeout=5.5)
-        if r.status_code == 200 and len(r.text) > 800:
-            return r.text
-    except Exception:
-        pass
+    RATE_LIMITER.wait_if_cooling()
+    for direct_attempt in range(3):
+        try:
+            r = requests.get(url, impersonate="chrome120", timeout=6.5)
+            if r.status_code == 200 and len(r.text) > 800:
+                return r.text
+            if r.status_code == 429:
+                wait_sec = 35.0 + direct_attempt * 25.0
+                RATE_LIMITER.trigger_cooldown(wait_sec)
+                RATE_LIMITER.wait_if_cooling()
+        except Exception:
+            time.sleep(2.0)
     return None
 
 
@@ -833,7 +872,7 @@ def load_clean_dataframe(custom_input: Path | str | None = None) -> pd.DataFrame
 
 def run_enrichment(
     limit: int | None = None,
-    workers: int = 6,
+    workers: int = 3,
     retry_empty: bool = False,
     input_file: Path | str | None = None,
 ) -> None:
@@ -918,6 +957,7 @@ def run_enrichment(
 
     def process_one(task: tuple[int, str, str, str, str]):
         idx, key, comp, code, city = task
+        time.sleep(random.uniform(0.6, 1.4))
         res = search_and_enrich_from_infolt(code, comp)
         return idx, key, comp, code, city, res
 
@@ -997,7 +1037,7 @@ def main() -> None:
         description="Enrich Lithuanian Specialised Construction data via info.lt"
     )
     parser.add_argument("--limit", type=int, default=None, help="Limit number of companies to enrich")
-    parser.add_argument("--workers", type=int, default=6, help="Number of concurrent worker threads (default: 6)")
+    parser.add_argument("--workers", type=int, default=3, help="Number of concurrent worker threads (default: 3)")
     parser.add_argument("--retry-empty", action="store_true", help="Retry companies previously marked as not found")
     parser.add_argument("--input", type=str, default=None, help="Custom input CSV path")
     args = parser.parse_args()
