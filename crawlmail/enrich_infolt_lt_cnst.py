@@ -2,7 +2,7 @@
 """
 DATA ENRICHMENT - LITHUANIAN SPECIALISED CONSTRUCTION VIA INFO.LT (NACE 43)
 =============================================================================
-Input:  LT_CNST_LTOR_0RAW.csv (Construction businesses from litorg.cc catalog 43)
+Input:  LT_CNST_LTOR_0RAW.csv (10,682 construction businesses from litorg.cc catalog 43)
 Output:
   - LT_CNST_INLT_1ENR.csv (Master enriched dataset with registration codes & financials)
   - LT_CNST_INLT_2COL.csv (Cold Mail 20-column format, email rows sorted first)
@@ -58,10 +58,26 @@ CSDL_DIR = ROOT_DIR / "csdl_mlt"
 ARCHIVE_DIR = ROOT_DIR / "archive" / "lt_lithuania"
 
 COLDMAIL_COLUMNS = [
-    "No.", "Công ty", "Chức danh", "Người liên hệ", "SĐT", "Liên Hệ",
-    "Email", "Liên Hệ mail", "Địa chỉ", "Lương", "Ngày đăng", "Hạn tuyển",
-    "Check gửi", "Last Subject", "Last Body HTML", "Trạng thái Reply",
-    "Lần Follow-up", "Ngày Follow-up gần nhất", "Mailbox đã dùng", "Category",
+    "No.",
+    "Công ty",
+    "Chức danh",
+    "Người liên hệ",
+    "SĐT",
+    "Liên Hệ",
+    "Email",
+    "Liên Hệ mail",
+    "Địa chỉ",
+    "Lương",
+    "Ngày đăng",
+    "Hạn tuyển",
+    "Check gửi",
+    "Last Subject",
+    "Last Body HTML",
+    "Trạng thái Reply",
+    "Lần Follow-up",
+    "Ngày Follow-up gần nhất",
+    "Mailbox đã dùng",
+    "Category",
 ]
 
 PERMANENT_BLACKLIST_COMPANIES = [
@@ -218,7 +234,7 @@ class PreValidatedProxyPool:
                 self.live_proxies.remove(bad_proxy)
 
 
-PROXY_POOL = PreValidatedProxyPool(enabled=False)
+PROXY_POOL = PreValidatedProxyPool(enabled=True)
 
 
 def clean_text(val) -> str:
@@ -249,328 +265,444 @@ def clean_phone_lt(phone_str: str) -> str:
     if not digits:
         return ""
     if digits.startswith("00"):
-        digits = "+" + digits[2:]
+        digits = digits[2:]
+    if digits.startswith("370"):
+        pass
     elif digits.startswith("8") and len(digits) == 9:
-        digits = "+370" + digits[1:]
+        digits = "370" + digits[1:]
     elif digits.startswith("6") and len(digits) == 8:
-        digits = "+370" + digits
-    elif digits.startswith("370") and not digits.startswith("+"):
-        digits = "+" + digits
-    elif not digits.startswith("+"):
-        digits = "+" + digits
-    return f"'{digits}"
+        digits = "370" + digits
+    elif len(digits) == 8:
+        digits = "370" + digits
+
+    if digits.startswith("370") and len(digits) == 11:
+        return f"'+370 {digits[3:5]} {digits[5:8]} {digits[8:]}"
+    elif digits.startswith("+370") and len(digits) == 12:
+        return f"'{digits[:4]} {digits[4:6]} {digits[6:9]} {digits[9:]}"
+    return f"'+{digits}"
 
 
 def clean_email(email_str: str) -> str:
-    """Clean email string, decoding URL encoding and removing non-breaking spaces (Rule 3)."""
-    if not email_str or str(email_str).lower() == "nan":
+    """Decode escapes, strip u00XX / %20 / nbsp / stuck tail artifacts, and validate (Rule 3)."""
+    if not email_str or not isinstance(email_str, str):
         return ""
-    s = urllib.parse.unquote(str(email_str)).strip().lower()
-    for bad in ("\u00a0", "\xa0", "&nbsp;", "%20", "\u200b", "\ufeff", " "):
-        s = s.replace(bad, "")
-    if s.startswith("20") and "@" in s and not s.startswith("202"):
-        s = s[2:]
-    s = s.strip(".,;:'\"<>[]()")
-    if "@" not in s or "." not in s.split("@")[-1]:
+    em = urllib.parse.unquote(str(email_str).strip())
+    for bad in ("\u00a0", "\xa0", "&nbsp;", "%20", "\u200b", "\u200e", "\u200f", "\ufeff", "\u202f", "\u3000"):
+        em = em.replace(bad, "")
+    em = re.sub(r"^(?:mailto:|https?://)\s*", "", em, flags=re.I)
+    em = re.sub(r"\s+", "", em)
+    em = em.strip(" .,;:\"'<>[](){}\\/").lower()
+    em = re.sub(r"^(?:\\?u00[0-9a-f]{2})+", "", em)
+    if re.match(r"^20[a-z][a-z0-9._%+-]*@", em):
+        em = em[2:]
+    em = re.sub(r"(\.[a-z]{2,6})www\..*$", r"\1", em, flags=re.I)
+    em = re.sub(r"(\.[a-z]{2,6})(?:tel|mob|phone|\+?\d{6,}).*$", r"\1", em, flags=re.I)
+    if "@" not in em or "." not in em.split("@")[-1]:
         return ""
-    if any(s.startswith(p) for p in JUNK_USERNAMES):
+    if any(em.startswith(p) for p in JUNK_USERNAMES):
         return ""
-    domain = s.split("@")[-1]
+    domain = em.split("@")[-1]
     if any(d in domain for d in JUNK_EMAIL_DOMAINS):
         return ""
-    if any(s.endswith(ext) for ext in INVALID_EXTS):
+    if any(em.endswith(ext) for ext in INVALID_EXTS):
         return ""
-    if not re.match(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$", s):
+    if not EMAIL_REGEX.match(em):
         return ""
-    return s
+    return em.strip(" .,;:\"'<>[](){}\\/")
 
 
-def decode_infolt_obfuscated_token(token: str) -> str:
-    """
-    Decode info.lt obfuscated strings (data-link-ob, data-text-ob).
-    Typically base64 encoded followed by XOR or reverse cipher.
-    """
-    if not token:
+def decode_info_lt_ob(encoded_str: str) -> str:
+    """Decode info.lt Base64 + XOR email/link obfuscation."""
+    if not encoded_str:
         return ""
     try:
-        raw_bytes = base64.b64decode(token)
-        for key in range(256):
-            decoded = "".join(chr(b ^ key) for b in raw_bytes)
-            if "@" in decoded and "." in decoded:
-                em = clean_email(decoded)
-                if em:
-                    return em
-        decoded_utf8 = raw_bytes.decode("utf-8", errors="ignore")
-        if "@" in decoded_utf8:
-            return clean_email(decoded_utf8)
+        raw = base64.b64decode(encoded_str).decode("utf-8").split(",")
+        key = int(raw[0])
+        decoded = "".join(chr(int(x) ^ key) for x in raw[1:])
+        return clean_email(decoded)
     except Exception:
-        pass
-    return ""
+        return ""
 
 
-def score_email_b2b(email: str, site_domain: str = "") -> int:
-    """
-    B2B Cold Mail score for Lithuanian construction sector.
-    Highest priority to HR, Director/Manager, Commercial/Estimating, then Info/Office.
-    """
-    if not email:
-        return 0
-    clean = clean_email(email)
-    if not clean:
-        return 0
+def decode_cloudflare_emails(html_text: str) -> list[str]:
+    """Extract and XOR-decode any Cloudflare data-cfemail tokens in HTML."""
+    results = []
+    for hex_str in re.findall(r'data-cfemail="([0-9a-fA-F]+)"', html_text or ""):
+        try:
+            data = bytes.fromhex(hex_str)
+            key = data[0]
+            decoded = "".join(chr(b ^ key) for b in data[1:])
+            em = clean_email(decoded)
+            if em and "@" in em:
+                results.append(em)
+        except Exception:
+            pass
+    return results
 
-    user, domain = clean.split("@", 1)
-    score = 0
 
-    if site_domain and domain.lower() in site_domain.lower():
+def score_email_b2b_lt(email: str, domain: str = "") -> int:
+    """Score B2B recruitment/business value of an email for construction staffing."""
+    e = clean_email(email)
+    if not e or "@" not in e or any(e.endswith(ext) for ext in INVALID_EXTS):
+        return -1
+    if not re.match(r"^[a-z0-9._%+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,10}$", e):
+        return -1
+    u, d = e.split("@", 1)
+    if len(u) <= 1 or len(d) <= 3:
+        return -1
+
+    if d in JUNK_EMAIL_DOMAINS or any(d.endswith("." + jd) for jd in JUNK_EMAIL_DOMAINS):
+        return -1
+    if u in JUNK_USERNAMES or any(b in u for b in ("youremail", "your-email", "yourname", "placeholder", "noreply", "donotreply")):
+        return -1
+
+    score = 10
+    clean_d = domain.lower().replace("www.", "").split("/")[0] if domain else ""
+    if clean_d and (clean_d in d or d in clean_d):
         score += 50
-    elif domain.endswith(".lt"):
+    elif d.endswith(".lt"):
         score += 30
 
-    if user in HR_USERNAMES or any(k in user for k in ("karjera", "darbas", "hr")):
-        score += 50
-    elif user in EXEC_USERNAMES or any(k in user for k in ("direktorius", "vadovas")):
-        score += 45
-    elif user in COMMERCIAL_USERNAMES or any(k in user for k in ("pardavim", "samatos", "projektai")):
+    if u in HR_USERNAMES:
+        score += 55
+    elif u in EXEC_USERNAMES:
+        score += 48
+    elif u in COMMERCIAL_USERNAMES:
         score += 42
-    elif user in OFFICIAL_USERNAMES or any(k in user for k in ("info", "biuras", "office")):
+    elif u in OFFICIAL_USERNAMES:
         score += 40
-    elif "." in user or "_" in user:
+    elif "." in u and score >= 60:
         score += 25
-    elif domain in ("gmail.com", "inbox.lt", "yahoo.com"):
+    elif d in ("gmail.com", "inbox.lt", "one.lt", "zebra.lt", "takas.lt"):
         score += 10
-    else:
-        score += 15
-
+    elif u in ("support", "admin", "help", "webmaster", "buhalterija", "saskaitos"):
+        score += 5
     return score
 
 
-def extract_emails_from_text(text: str) -> set[str]:
-    """Extract and validate all plain and obfuscated email addresses from text."""
-    found = set()
-    if not text:
+def select_best_email(emails: list[str] | set[str], domain: str = "") -> str:
+    """Return single highest-scoring valid B2B email."""
+    valid = [clean_email(e) for e in emails if e]
+    valid = [e for e in set(valid) if e and score_email_b2b_lt(e, domain) > 0]
+    if not valid:
+        return ""
+    return max(valid, key=lambda e: score_email_b2b_lt(e, domain))
+
+
+def normalize_company_name(name: str) -> str:
+    """Normalize Lithuanian company names per Rule 11 for strict comparison."""
+    raw = re.sub(r"\([^\)]*\)|\[[^\]]*\]", " ", str(name or ""))
+    norm = unicodedata.normalize("NFKD", raw).lower()
+    ascii_name = "".join(c for c in norm if not unicodedata.combining(c))
+    legal_forms = ("uab", "mb", "ab", "ii", "vsi", "tub", "kub", "vi", "vį", "filialas", "atstovybe")
+    for lf in legal_forms:
+        ascii_name = re.sub(rf"\b{lf}\b", " ", ascii_name)
+    return " ".join(re.sub(r"[^a-z0-9]", " ", ascii_name).split())
+
+
+def is_valid_name_match(csv_name: str, candidate_name: str) -> bool:
+    """Strict token/substring match between input company name and info.lt search result."""
+    q = normalize_company_name(csv_name)
+    c = normalize_company_name(candidate_name)
+    if not q or not c:
+        return False
+    if q == c:
+        return True
+    if len(q) >= 4 and (q in c or c in q):
+        return True
+    q_tok = set(q.split())
+    c_tok = set(c.split())
+    return bool(len(q_tok) > 1 and len(q_tok & c_tok) >= len(q_tok) * 0.7)
+
+
+def is_clean_business_website(url_str: str) -> bool:
+    """Reject social media and directory URLs when extracting company website."""
+    low = (url_str or "").lower()
+    return bool(low and not any(bad in low for bad in SOCIAL_OR_DIRECTORY_DOMAINS))
+
+
+def fetch_infolt_html(url: str, max_retries: int = 4) -> str | None:
+    """Fetch HTML from info.lt using pre-validated proxies with direct fallback."""
+    for _ in range(max_retries):
+        p = PROXY_POOL.get_proxy()
+        proxies = {"http": f"http://{p}", "https": f"http://{p}"} if p else None
+        try:
+            r = requests.get(url, proxies=proxies, impersonate="chrome120", timeout=6.0)
+            if r.status_code == 200 and len(r.text) > 800:
+                return r.text
+            if r.status_code in (403, 429) and p:
+                PROXY_POOL.remove_proxy(p)
+        except Exception:
+            if p:
+                PROXY_POOL.remove_proxy(p)
+
+    # Direct fallback without proxy
+    try:
+        r = requests.get(url, impersonate="chrome120", timeout=5.5)
+        if r.status_code == 200 and len(r.text) > 800:
+            return r.text
+    except Exception:
+        pass
+    return None
+
+
+def extract_emails_from_html(html_text: str) -> set[str]:
+    """Extract mailto, Cloudflare data-cfemail, obfuscated, and visible-DOM emails from HTML."""
+    found: set[str] = set()
+    if not html_text:
         return found
 
-    for match in EMAIL_REGEX.findall(text):
-        em = clean_email(match)
-        if em:
+    soup = BeautifulSoup(html_text, "html.parser")
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("mailto:") or "@" in href:
+            em = clean_email(href)
+            if em and "@" in em:
+                found.add(em)
+
+    for cf_em in decode_cloudflare_emails(html_text):
+        found.add(cf_em)
+
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    visible_text = soup.get_text(" ", strip=True)
+
+    for pattern in OBFUSCATED_PATTERNS:
+        for m in pattern.finditer(visible_text):
+            em = clean_email(f"{m.group(1)}@{m.group(2)}.{m.group(3)}")
+            if em and "@" in em:
+                found.add(em)
+
+    for raw_em in EMAIL_REGEX.findall(visible_text):
+        em = clean_email(raw_em)
+        if em and "@" in em:
             found.add(em)
 
-    for pat in OBFUSCATED_PATTERNS:
-        for match in pat.findall(text):
-            if isinstance(match, tuple) and len(match) == 3:
-                cand = f"{match[0]}@{match[1]}.{match[2]}"
-                em = clean_email(cand)
-                if em:
-                    found.add(em)
     return found
 
 
-def crawl_website_for_email(site_url: str, comp_name: str = "") -> str:
-    """
-    Fast direct website email crawler for Lithuanian construction companies.
-    Scans homepage and Baltic subpaths: /kontaktai, /apie-mus, /karjera, /statyba.
-    """
-    if not site_url or not site_url.startswith(("http://", "https://")):
-        return ""
-    if any(d in site_url.lower() for d in SOCIAL_OR_DIRECTORY_DOMAINS):
-        return ""
+def link_priority(label: str) -> int:
+    """Assign Priority for <a> menu links."""
+    if any(kw in label for kw in CONTACT_PRIMARY_KEYWORDS):
+        return 12
+    if any(kw in label for kw in CONTACT_HR_KEYWORDS):
+        return 10
+    if any(kw in label for kw in CONTACT_CNST_KEYWORDS):
+        return 9
+    if any(kw in label for kw in CONTACT_ABOUT_KEYWORDS):
+        return 8
+    return 0
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "lt-LT,lt;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
+
+def crawl_website_for_email(site_url: str) -> str:
+    """Fallback crawler checking homepage plus Baltic contact / career subpaths."""
+    if not is_clean_business_website(site_url):
+        return ""
+    u_str = site_url.strip()
+    if not u_str.startswith(("http://", "https://")):
+        u_str = "https://" + u_str
 
     try:
-        parsed = urllib.parse.urlparse(site_url)
-        site_domain = parsed.netloc.lower()
+        parsed = urllib.parse.urlparse(u_str)
         base_url = f"{parsed.scheme}://{parsed.netloc}"
+        domain = parsed.netloc
+    except Exception:
+        return ""
 
-        session = requests.Session(impersonate="chrome120")
-        resp = session.get(site_url, headers=headers, timeout=7.0, verify=False)
+    try:
+        resp = requests.get(u_str, impersonate="chrome120", timeout=4.5, verify=False)
         if resp.status_code != 200:
             return ""
-
-        candidates = list(extract_emails_from_text(resp.text))
-        if candidates:
-            candidates.sort(key=lambda e: score_email_b2b(e, site_domain), reverse=True)
-            return candidates[0]
-
-        # Scan subpages
-        soup = BeautifulSoup(resp.text, "html.parser")
-        sub_urls = []
-        for a in soup.find_all("a", href=True):
-            href = a["href"].strip()
-            if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
-                continue
-            full_u = urllib.parse.urljoin(base_url, href).split("#")[0].rstrip("/")
-            if full_u.startswith(base_url) and full_u != site_url.rstrip("/"):
-                h_low = href.lower()
-                if any(k in h_low for k in CONTACT_PRIMARY_KEYWORDS + CONTACT_HR_KEYWORDS + CONTACT_CNST_KEYWORDS + CONTACT_ABOUT_KEYWORDS):
-                    if full_u not in sub_urls:
-                        sub_urls.append(full_u)
-
-        if not sub_urls:
-            for p in BALTIC_FALLBACK_PATHS:
-                sub_urls.append(f"{base_url}{p}")
-
-        sub_candidates = []
-        for u in sub_urls[:4]:
-            try:
-                r_sub = session.get(u, headers=headers, timeout=5.0, verify=False)
-                if r_sub.status_code == 200:
-                    ems = extract_emails_from_text(r_sub.text)
-                    for e in ems:
-                        sub_candidates.append(e)
-                    if sub_candidates:
-                        break
-            except Exception:
-                continue
-
-        if sub_candidates:
-            sub_candidates.sort(key=lambda e: score_email_b2b(e, site_domain), reverse=True)
-            return sub_candidates[0]
-
+        home_html = resp.text
     except Exception:
-        pass
-    return ""
+        return ""
 
+    emails = extract_emails_from_html(home_html)
+    best = select_best_email(emails, domain)
+    if best and score_email_b2b_lt(best, domain) >= 90:
+        return best
 
-def lookup_infolt_company(company_code: str, company_name: str) -> dict:
-    """
-    Search and scrape company details from info.lt by registration code or strict name match.
-    Returns: dict with phone, email, website, director, address.
-    """
-    res = {
-        "SDT": "",
-        "Website": "",
-        "Email": "",
-        "Nguoi_Lien_He": "",
-        "Dia_Chi": "",
-        "Info_URL": "",
-    }
+    soup = BeautifulSoup(home_html, "html.parser")
+    prioritized: list[tuple[int, str]] = []
+    seen_paths = {u_str.rstrip("/"), base_url.rstrip("/")}
 
-    if not company_code and not company_name:
-        return res
+    for a in soup.find_all("a", href=True):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        full_u = urllib.parse.urljoin(base_url, href)
+        clean_u = full_u.split("#")[0].rstrip("/")
+        if not clean_u.startswith(base_url) or clean_u in seen_paths:
+            continue
+        label = (a.get_text(" ", strip=True) + " " + href).lower()
+        prio = link_priority(label)
+        if prio > 0:
+            seen_paths.add(clean_u)
+            prioritized.append((prio, clean_u))
 
-    session = requests.Session(impersonate="chrome120")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "lt-LT,lt;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
+    if not prioritized:
+        for sp in BALTIC_FALLBACK_PATHS:
+            guess_u = f"{base_url.rstrip('/')}{sp}"
+            if guess_u.rstrip("/") not in seen_paths:
+                seen_paths.add(guess_u.rstrip("/"))
+                prioritized.append((2, guess_u))
 
-    detail_url = ""
-    # 1. Search by Company Code (Exact FirmCode lookup)
-    if company_code and company_code.isdigit():
-        search_url = f"https://www.info.lt/imones/{company_code}"
+    prioritized.sort(key=lambda x: -x[0])
+    for _, sub_url in prioritized[:5]:
         try:
-            r = session.get(search_url, headers=headers, timeout=8.0, verify=False, allow_redirects=True)
-            if r.status_code == 200:
-                if "/imone/" in r.url:
-                    detail_url = r.url
-                    soup = BeautifulSoup(r.text, "html.parser")
-                else:
-                    soup = BeautifulSoup(r.text, "html.parser")
-                    first_link = soup.select_one("a.firm-title, a[href*='/imone/']")
-                    if first_link and first_link.get("href"):
-                        h = first_link["href"].strip()
-                        detail_url = urllib.parse.urljoin("https://www.info.lt", h)
-                        r2 = session.get(detail_url, headers=headers, timeout=8.0, verify=False)
-                        if r2.status_code == 200:
-                            soup = BeautifulSoup(r2.text, "html.parser")
+            sub_resp = requests.get(sub_url, impersonate="chrome120", timeout=4.0, verify=False)
+            if sub_resp.status_code == 200:
+                emails.update(extract_emails_from_html(sub_resp.text))
+                best = select_best_email(emails, domain)
+                if best and score_email_b2b_lt(best, domain) >= 90:
+                    return best
         except Exception:
             pass
 
-    # 2. Fallback to name search
-    if not detail_url and company_name:
-        clean_n = re.sub(r"\b(uab|mb|ab|všį|vsi|iį|ii|kb)\b", "", company_name, flags=re.I).strip()
-        search_url = f"https://www.info.lt/paieska/{urllib.parse.quote(clean_n)}"
-        try:
-            r = session.get(search_url, headers=headers, timeout=8.0, verify=False)
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                first_link = soup.select_one("a.firm-title, a[href*='/imone/']")
-                if first_link and first_link.get("href"):
-                    h = first_link["href"].strip()
-                    detail_url = urllib.parse.urljoin("https://www.info.lt", h)
-                    r2 = session.get(detail_url, headers=headers, timeout=8.0, verify=False)
-                    if r2.status_code == 200:
-                        soup = BeautifulSoup(r2.text, "html.parser")
-        except Exception:
-            pass
+    return select_best_email(emails, domain)
 
+
+def resolve_infolt_detail_url(comp_code: str, comp_name: str) -> tuple[str | None, bool]:
+    """Locate exact company detail URL on info.lt by FirmCode, then strict name match."""
+    saw_response = False
+    clean_code = re.sub(r"\D", "", str(comp_code or "").strip())
+    if len(clean_code) in (7, 8, 9):
+        search_url = f"https://www.info.lt/en?action=ieskoti&page=imones&view=detali&FirmCode={clean_code}"
+        html = fetch_infolt_html(search_url)
+        if html:
+            saw_response = True
+            soup = BeautifulSoup(html, "html.parser")
+            a = soup.select_one("h2.pavadinimas_paprastas a[href]")
+            if a:
+                return a["href"], True
+
+    if comp_name:
+        clean_q = re.sub(r"\([^\)]*\)|\[[^\]]*\]", "", comp_name).strip()
+        clean_q = re.sub(r"\b(UAB|MB|AB|IĮ|VšĮ|TŪB|KŪB|VĮ|VI)\b", "", clean_q, flags=re.I).strip(" ,-\"'")
+        if clean_q:
+            search_url = f"https://www.info.lt/en?action=ieskoti&page=imones&view=greita&q={urllib.parse.quote_plus(clean_q)}"
+            html = fetch_infolt_html(search_url)
+            if html:
+                saw_response = True
+                soup = BeautifulSoup(html, "html.parser")
+                for h2 in soup.find_all("h2", class_="pavadinimas_paprastas"):
+                    a = h2.find("a", href=True)
+                    if a and is_valid_name_match(comp_name, a.get_text(" ", strip=True)):
+                        return a["href"], True
+    return None, saw_response
+
+
+def search_and_enrich_from_infolt(comp_code: str, comp_name: str) -> dict | None:
+    """Lookup a company on info.lt, decode emails/contacts, and fallback-crawl website."""
+    detail_url, saw_response = resolve_infolt_detail_url(comp_code, comp_name)
     if not detail_url:
-        return res
+        return {"checked": True, "not_found": True} if saw_response else None
 
-    res["Info_URL"] = detail_url
+    det_html = fetch_infolt_html(detail_url)
+    if not det_html:
+        return None
 
-    # Parse details from company profile page on info.lt
-    try:
-        # Phone
-        phone_el = soup.select_one("a[href^='tel:'], [data-link-ob*='tel'], .firm-phone, .phone")
-        if phone_el:
-            p_val = phone_el.get_text() or phone_el.get("href", "")
-            res["SDT"] = clean_phone_lt(p_val)
+    soup = BeautifulSoup(det_html, "html.parser")
+    found_emails: list[str] = []
+    found_phones: list[str] = []
+    found_website = ""
+    manager_name = ""
+    manager_title = "Vadovas / Statybos Vadovas"
+    full_address = ""
 
-        # Website
-        web_el = soup.select_one("a.firm-url, a[target='_blank'][rel*='nofollow'], a[href^='http']:not([href*='info.lt'])")
-        if web_el and web_el.get("href"):
-            w_href = web_el["href"].strip()
-            if not any(d in w_href.lower() for d in SOCIAL_OR_DIRECTORY_DOMAINS):
-                res["Website"] = w_href
+    for attr in ("data-text-ob", "data-link-ob"):
+        for tag in soup.find_all(attrs={attr: True}):
+            dec = decode_info_lt_ob(tag.get(attr, ""))
+            if dec and "@" in dec:
+                found_emails.append(dec)
 
-        # Email from direct mailto or obfuscated tokens
-        email_el = soup.select_one("a[href^='mailto:']")
-        if email_el:
-            m = email_el["href"].replace("mailto:", "").split("?")[0].strip()
-            res["Email"] = clean_email(m)
+    for row in soup.find_all("div", class_="row"):
+        c4 = row.find("div", class_="col-xs-4")
+        c8 = row.find("div", class_="col-xs-8")
+        if not c4 or not c8:
+            continue
+        label = clean_text(c4.get_text()).lower()
+        val = clean_text(" ".join(c8.stripped_strings))
 
-        if not res["Email"]:
-            ob_el = soup.select_one("[data-link-ob], [data-text-ob]")
-            if ob_el:
-                tok = ob_el.get("data-link-ob") or ob_el.get("data-text-ob")
-                res["Email"] = decode_infolt_obfuscated_token(tok)
+        if any(k in label for k in ("website", "tinklapis", "tinklalapis")):
+            a_tag = c8.find("a", href=True)
+            cand_web = a_tag["href"].strip() if a_tag and a_tag["href"].startswith("http") else ""
+            if not cand_web and val and "." in val:
+                cand_web = val if val.startswith("http") else f"https://{val}"
+            if cand_web and is_clean_business_website(cand_web):
+                found_website = cand_web
+        elif "phone" in label or "telefonas" in label:
+            m_ph = re.search(r"(\(\+370\)\s*\d+[\d\s]*|\+370\s*\d+[\d\s]*|\(0\s*\d+\)\s*\d+[\d\s]*|8\s*\d+[\d\s]*)", val)
+            if m_ph:
+                ph = clean_phone_lt(m_ph.group(1))
+                if ph:
+                    found_phones.append(ph)
+        elif any(k in label for k in ("direktor", "vadov", "manager", "pirminink", "prezident", "savinink", "general")):
+            manager_title = clean_text(c4.get_text()) or "Vadovas / Statybos Vadovas"
+            manager_name = val
 
-        # Manager / Director
-        vadovas_el = soup.select_one(".firm-manager, .vadovas, td:has-text('Vadovas') + td, div:has-text('Vadovas')")
-        if vadovas_el:
-            v_txt = clean_text(vadovas_el.get_text())
-            v_clean = re.sub(r"(?:Vadovas|Direktorius|Generalinis direktorius|Prezidentas)[:\s]*", "", v_txt, flags=re.I).strip()
-            if v_clean and len(v_clean) < 60:
-                res["Nguoi_Lien_He"] = v_clean
+    for kt in soup.select('span.kont_tel, [itemprop="telephone"]'):
+        ph = clean_phone_lt(kt.get_text(strip=True))
+        if ph:
+            found_phones.append(ph)
 
-        # Address
-        addr_el = soup.select_one(".firm-address, .address, [itemprop='streetAddress']")
-        if addr_el:
-            res["Dia_Chi"] = clean_text(addr_el.get_text())
+    addr_elem = soup.find(attrs={"itemprop": "address"})
+    if addr_elem:
+        full_address = clean_text(addr_elem.get_text(" ", strip=True))
+    if not full_address:
+        h1 = soup.find("h1")
+        if h1 and h1.find_next_sibling():
+            sib_lines = h1.find_next_sibling().get_text(" ", strip=True).splitlines()
+            if sib_lines:
+                full_address = clean_text(sib_lines[0])
 
-    except Exception:
-        pass
+    best_phone = found_phones[0] if found_phones else ""
+    best_email = select_best_email(found_emails, found_website)
 
-    # If Website found but no email on info.lt, crawl website directly!
-    if res["Website"] and not res["Email"]:
-        w_email = crawl_website_for_email(res["Website"], company_name)
-        if w_email:
-            res["Email"] = w_email
+    if not best_email and found_website:
+        best_email = crawl_website_for_email(found_website)
 
-    return res
-
-
-def load_cache() -> dict[str, dict]:
-    """Load existing cache from JSON file."""
-    if CACHE_FILE.exists():
-        try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"[WARN] Failed to load cache file: {e}")
-    return {}
+    return {
+        "checked": True,
+        "Email": best_email,
+        "SDT": best_phone,
+        "Website": found_website,
+        "Nguoi_Quan_Ly": manager_name,
+        "Chuc_Danh": manager_title,
+        "Dia_Chi": full_address,
+        "InfoLT_URL": detail_url,
+    }
 
 
-def save_cache(cache: dict[str, dict]) -> None:
-    """Save cache atomically to disk."""
+def apply_cache_record(df: pd.DataFrame, idx: int, rec: dict) -> None:
+    """Populate a DataFrame row safely from a cached enrichment dictionary."""
+    em = rec.get("Email", "")
+    if em:
+        df.at[idx, "Email"] = clean_email(em)
+
+    web = rec.get("Website") or rec.get("Web") or ""
+    if web and not clean_text(df.at[idx, "Website"]):
+        df.at[idx, "Website"] = clean_text(web)
+
+    sdt = rec.get("SDT") or rec.get("Phone") or ""
+    if sdt and not clean_text(df.at[idx, "SDT"]):
+        df.at[idx, "SDT"] = clean_phone_lt(sdt)
+
+    manager = rec.get("Nguoi_Quan_Ly") or rec.get("Leader") or ""
+    if manager and not clean_text(df.at[idx, "Nguoi_Quan_Ly"]):
+        df.at[idx, "Nguoi_Quan_Ly"] = clean_text(manager)
+
+    title = rec.get("Chuc_Danh") or rec.get("Role") or ""
+    if title and not clean_text(df.at[idx, "Chuc_Danh"]):
+        df.at[idx, "Chuc_Danh"] = clean_text(title)
+
+    addr = rec.get("Dia_Chi") or rec.get("Address") or ""
+    if addr and not clean_text(df.at[idx, "Dia_Chi"]):
+        df.at[idx, "Dia_Chi"] = clean_text(addr)
+
+
+def save_cache(cache: dict) -> None:
+    """Persist checkpoint JSON atomically."""
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = CACHE_FILE.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -578,179 +710,282 @@ def save_cache(cache: dict[str, dict]) -> None:
     os.replace(tmp_path, CACHE_FILE)
 
 
+def export_and_sync_all_files(df: pd.DataFrame) -> int:
+    """Export 1ENR, 2COL, and ONLY_EMAILS_READY CSVs (utf-8-sig) and sync folders."""
+    df_out = df.copy()
+    if "Cong ty" in df_out.columns:
+        df_out = df_out[~df_out["Cong ty"].apply(is_blacklisted_company)].reset_index(drop=True)
+
+    df_out["SDT"] = df_out["SDT"].apply(clean_phone_lt)
+    df_out["Email"] = df_out["Email"].apply(clean_email)
+
+    has_em = df_out[df_out["Email"] != ""].copy()
+    no_em = df_out[df_out["Email"] == ""].copy()
+    df_sorted = pd.concat([has_em, no_em], ignore_index=True)
+    df_sorted["No."] = range(1, len(df_sorted) + 1)
+    df_sorted.to_csv(OUTPUT_1ENR_PATH, index=False, encoding="utf-8-sig")
+
+    coldmail_rows = []
+    for _, r in df_sorted.iterrows():
+        comp_name = clean_text(r.get("Cong ty", ""))
+        manager = clean_text(r.get("Nguoi_Quan_Ly", ""))
+        title = clean_text(r.get("Chuc_Danh", "")) or ("Direktorius" if manager else "Vadovas / Statybos Vadovas")
+        web_val = clean_text(r.get("Website", ""))
+        email_val = clean_email(r.get("Email", ""))
+        phone_val = clean_phone_lt(r.get("SDT", ""))
+        city_val = clean_text(r.get("City", ""))
+        addr_val = clean_text(r.get("Dia_Chi", "")) or clean_text(r.get("Dia chi", ""))
+        if not addr_val and city_val:
+            addr_val = f"{city_val}, Lithuania"
+
+        cat_val = clean_text(r.get("Category", "")) or clean_text(r.get("Catalog_Name", ""))
+        if not cat_val:
+            cat_val = "Specialised Construction (Lithuania)"
+
+        emp_val = clean_text(r.get("So_Nhan_Vien", ""))
+        han_tuyen_str = f"Darbuotojai: {emp_val}" if emp_val else ""
+
+        coldmail_rows.append(
+            {
+                "No.": r.get("No.", ""),
+                "Công ty": comp_name,
+                "Chức danh": title,
+                "Người liên hệ": manager if manager else "Vadovas",
+                "SĐT": phone_val,
+                "Liên Hệ": web_val if web_val else clean_text(r.get("Detail_URL", "")),
+                "Email": email_val,
+                "Liên Hệ mail": f"mailto:{email_val}" if email_val else web_val,
+                "Địa chỉ": addr_val or "Lithuania",
+                "Lương": clean_text(r.get("Doanh_Thu", "")),
+                "Ngày đăng": clean_text(r.get("Nam_Thanh_Lap", "")),
+                "Hạn tuyển": han_tuyen_str,
+                "Check gửi": "Chưa gửi",
+                "Last Subject": "",
+                "Last Body HTML": "",
+                "Trạng thái Reply": "",
+                "Lần Follow-up": "",
+                "Ngày Follow-up gần nhất": "",
+                "Mailbox đã dùng": "",
+                "Category": cat_val,
+            }
+        )
+
+    df_2col = pd.DataFrame(coldmail_rows, columns=COLDMAIL_COLUMNS)
+    df_2col.to_csv(OUTPUT_2COL_PATH, index=False, encoding="utf-8-sig")
+
+    df_ready = df_2col[df_2col["Email"] != ""].copy()
+    df_ready["No."] = range(1, len(df_ready) + 1)
+    df_ready.to_csv(OUTPUT_READY_PATH, index=False, encoding="utf-8-sig")
+
+    for extra_dir in (CSDL_DIR, ARCHIVE_DIR):
+        extra_dir.mkdir(parents=True, exist_ok=True)
+        for src_path in (OUTPUT_1ENR_PATH, OUTPUT_2COL_PATH, OUTPUT_READY_PATH):
+            try:
+                shutil.copy2(src_path, extra_dir / src_path.name)
+            except Exception:
+                pass
+
+    return len(has_em)
+
+
+def load_clean_dataframe(custom_input: Path | str | None = None) -> pd.DataFrame:
+    """Load input CSV, ensure enrichment columns, and drop blacklisted companies."""
+    target_path = Path(custom_input) if custom_input else INPUT_CSV_PATH
+    if not target_path.exists():
+        fallback_paths = [
+            ROOT_DIR / "LT_CNST_LTOR_2COL.csv",
+            ROOT_DIR / "csdl_mlt" / "LT_CNST_LTOR_0RAW.csv",
+            ROOT_DIR / "csdl_mlt" / "LT_CNST_LTOR_2COL.csv",
+        ]
+        for fb in fallback_paths:
+            if fb.exists():
+                target_path = fb
+                break
+
+    df = pd.read_csv(target_path, encoding="utf-8-sig", dtype=str).fillna("")
+    if "Cong ty" in df.columns:
+        df = df[~df["Cong ty"].apply(is_blacklisted_company)].reset_index(drop=True)
+    elif "Công ty" in df.columns:
+        df = df[~df["Công ty"].apply(is_blacklisted_company)].reset_index(drop=True)
+        df.rename(columns={"Công ty": "Cong ty"}, inplace=True)
+
+    if "Company_Code" not in df.columns:
+        df["Company_Code"] = ""
+    for idx in range(len(df)):
+        if not clean_text(df.at[idx, "Company_Code"]):
+            lien_he = str(df.at[idx, "Liên Hệ"] or df.at[idx, "Detail_URL"] or "")
+            m_code = re.search(r"/company/(\d+)/", lien_he)
+            if m_code:
+                df.at[idx, "Company_Code"] = m_code.group(1)
+
+    if "City" not in df.columns:
+        df["City"] = ""
+        for idx in range(len(df)):
+            addr = str(df.at[idx, "Địa chỉ"] or df.at[idx, "Dia chi"] or "")
+            if addr:
+                df.at[idx, "City"] = addr.split(",")[0].replace("Lithuania", "").strip()
+
+    for col in ("Website", "Email", "SDT", "Nguoi_Quan_Ly", "Chuc_Danh", "Dia_Chi"):
+        if col not in df.columns:
+            df[col] = ""
+    return df
+
+
 def run_enrichment(
-    input_csv: Path | str | None = None,
     limit: int | None = None,
-    start_idx: int = 0,
-    workers: int = 8,
-    reset_cache: bool = False,
+    workers: int = 6,
+    retry_empty: bool = False,
+    input_file: Path | str | None = None,
 ) -> None:
-    """Main enrichment workflow."""
-    in_path = Path(input_csv) if input_csv else INPUT_CSV_PATH
-    if not in_path.exists():
-        print(f"[ERROR] Source input CSV not found: {in_path}")
-        print("Please run the catalog scraper first to generate LT_CNST_LTOR_0RAW.csv!")
-        return
+    """Execute concurrent info.lt enrichment with proxy rotation and atomic checkpoints."""
+    target_in = Path(input_file) if input_file else INPUT_CSV_PATH
+    if not target_in.exists() and (ROOT_DIR / "LT_CNST_LTOR_2COL.csv").exists():
+        target_in = ROOT_DIR / "LT_CNST_LTOR_2COL.csv"
 
     print("=" * 80)
     print("🏗️   DATA ENRICHMENT - LITHUANIAN SPECIALISED CONSTRUCTION VIA INFO.LT (NACE 43)")
-    print(f"  Source Input  : {in_path.name}")
-    print(f"  Output 1ENR   : {OUTPUT_1ENR_PATH.name}")
-    print(f"  Output 2COL   : {OUTPUT_2COL_PATH.name}")
-    print(f"  Emails Ready  : {OUTPUT_READY_PATH.name}")
-    print(f"  Workers       : {workers} threads")
+    print(f"  Input CSV   : {target_in.name}")
+    print(f"  Master 1ENR : {OUTPUT_1ENR_PATH.name}")
+    print(f"  ColdMail    : {OUTPUT_2COL_PATH.name}")
+    print(f"  Ready Only  : {OUTPUT_READY_PATH.name}")
+    print(f"  Workers     : {workers} | Proxy pool: {'ON' if PROXY_POOL.enabled else 'OFF'}")
     if limit:
-        print(f"  Limit         : {limit} companies")
-    print("=" * 80 + "\n")
+        print(f"  Limit       : {limit} companies")
+    print("=" * 80)
 
-    df_raw = pd.read_csv(in_path, dtype=str, encoding="utf-8-sig").fillna("")
-    print(f"[*] Loaded {len(df_raw):,} raw companies from {in_path.name}")
+    if not target_in.exists():
+        print(f"[ERROR] Input file not found: {target_in}")
+        return
 
-    cache = {} if reset_cache else load_cache()
-    if cache:
-        print(f"[*] Loaded {len(cache):,} cached records from {CACHE_FILE.name}")
+    df = load_clean_dataframe(target_in)
+    cache: dict[str, dict] = {}
+    if CACHE_FILE.exists():
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            print(f"[*] Loaded {len(cache):,} entries from cache.")
+        except Exception as e:
+            print(f"[!] Could not load cache: {e}")
 
-    records_to_process = []
-    for idx, row in df_raw.iterrows():
-        comp_name = clean_text(row.get("Cong ty", ""))
-        comp_code = clean_text(row.get("Company_Code", ""))
-        cache_key = comp_code if comp_code else comp_name.lower()
-        records_to_process.append((idx, comp_code, comp_name, cache_key, row))
+    pending_indices: list[int] = []
+    cached_emails = 0
 
-    if start_idx > 0:
-        records_to_process = records_to_process[start_idx:]
+    for idx, row in df.iterrows():
+        comp = clean_text(row.get("Cong ty", ""))
+        code = clean_text(row.get("Company_Code", ""))
+        key = code if code else comp
+
+        rec = cache.get(key)
+        if not rec and comp.lower() in cache:
+            rec = cache.get(comp.lower())
+
+        if rec:
+            apply_cache_record(df, idx, rec)
+            if clean_email(df.at[idx, "Email"]):
+                cached_emails += 1
+                continue
+            if rec.get("checked") and not retry_empty:
+                continue
+        if not clean_email(df.at[idx, "Email"]):
+            pending_indices.append(idx)
+
     if limit:
-        records_to_process = records_to_process[:limit]
+        pending_indices = pending_indices[:limit]
 
-    pending = [(idx, code, name, k, r) for (idx, code, name, k, r) in records_to_process if k not in cache]
-    print(f"[*] Total target: {len(records_to_process):,} | Cached: {len(records_to_process) - len(pending):,} | Pending: {len(pending):,}\n")
+    print(
+        f"[*] Total rows: {len(df):,} | Cached with Email: {cached_emails:,} | Pending lookup: {len(pending_indices):,}\n"
+    )
+
+    if not pending_indices:
+        total_em = export_and_sync_all_files(df)
+        print(f"[+] Nothing pending to fetch. Exported total emails: {total_em:,}")
+        return
+
+    PROXY_POOL.refresh()
 
     lock = threading.Lock()
     processed = 0
-    new_emails = 0
+    newly_found = 0
 
-    def process_one_item(item):
-        idx, code, name, k, r = item
-        info = lookup_infolt_company(code, name)
-        return k, info, idx
+    tasks = []
+    for idx in pending_indices:
+        row = df.loc[idx]
+        comp = clean_text(row.get("Cong ty", ""))
+        code = clean_text(row.get("Company_Code", ""))
+        city = clean_text(row.get("City", ""))
+        key = code if code else comp
+        tasks.append((idx, key, comp, code, city))
 
-    if pending:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(process_one_item, it): it for it in pending}
-            for fut in as_completed(futures):
-                try:
-                    k, info, idx = fut.result()
-                except Exception as ex:
-                    with lock:
-                        processed += 1
-                        print(f"[{processed}/{len(pending)}] [ERR] {ex}")
-                    continue
+    def process_one(task: tuple[int, str, str, str, str]):
+        idx, key, comp, code, city = task
+        res = search_and_enrich_from_infolt(code, comp)
+        return idx, key, comp, code, city, res
 
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, 12))) as executor:
+        futures = [executor.submit(process_one, t) for t in tasks]
+        for fut in as_completed(futures):
+            try:
+                idx, key, comp, code, city, res = fut.result()
+            except Exception as err:
                 with lock:
                     processed += 1
-                    cache[k] = info
-                    em_val = info.get("Email", "")
-                    if em_val:
-                        new_emails += 1
-                        print(f"[{processed}/{len(pending)}] [+] {k:12} | Tel: {info.get('SDT',''):15} | Email: {em_val}")
-                    elif info.get("SDT"):
-                        print(f"[{processed}/{len(pending)}] [~] {k:12} | Tel: {info.get('SDT',''):15} | (Web: {info.get('Website','')[:25]})")
-                    else:
-                        print(f"[{processed}/{len(pending)}] [-] {k:12} | Not found on info.lt")
+                    print(f"[{processed}/{len(pending_indices)}] [ERR] {err}")
+                continue
 
-                    if processed % 20 == 0:
-                        save_cache(cache)
+            with lock:
+                processed += 1
+                if res and not res.get("not_found"):
+                    apply_cache_record(df, idx, res)
+                    if res.get("Email"):
+                        newly_found += 1
+                        print(
+                            f"[{processed:04d}/{len(pending_indices)}] [+] {comp[:26]:26} ({code:9}) -> {res['Email']:30} | Web: {res.get('Website', '')[:25]}"
+                        )
+                    elif res.get("Website") or res.get("SDT"):
+                        print(
+                            f"[{processed:04d}/{len(pending_indices)}] [~] {comp[:26]:26} ({code:9}) -> Web: {res.get('Website', '')[:25]:25} | Phone: {res.get('SDT', '')}"
+                        )
+                    else:
+                        print(f"[{processed:04d}/{len(pending_indices)}] [-] {comp[:26]:26} ({code:9}) -> Found on info.lt, no public contact")
+                    cache[key] = {
+                        "checked": True,
+                        "Email": res.get("Email", ""),
+                        "SDT": clean_phone_lt(res.get("SDT", "") or df.at[idx, "SDT"]),
+                        "Website": res.get("Website", "") or df.at[idx, "Website"],
+                        "Nguoi_Quan_Ly": res.get("Nguoi_Quan_Ly", "") or df.at[idx, "Nguoi_Quan_Ly"],
+                        "Chuc_Danh": res.get("Chuc_Danh", "") or df.at[idx, "Chuc_Danh"],
+                        "Dia_Chi": res.get("Dia_Chi", "") or df.at[idx, "Dia_Chi"],
+                    }
+                elif res and res.get("not_found"):
+                    print(f"[{processed:04d}/{len(pending_indices)}] [x] {comp[:26]:26} ({code:9} | {city[:12]}) -> Not listed on info.lt")
+                    cache[key] = {
+                        "checked": True,
+                        "Email": "",
+                        "SDT": clean_phone_lt(df.at[idx, "SDT"]),
+                        "Website": clean_text(df.at[idx, "Website"]),
+                        "Nguoi_Quan_Ly": clean_text(df.at[idx, "Nguoi_Quan_Ly"]),
+                        "Chuc_Danh": clean_text(df.at[idx, "Chuc_Danh"]),
+                        "Dia_Chi": clean_text(df.at[idx, "Dia_Chi"]),
+                    }
+                else:
+                    print(f"[{processed:04d}/{len(pending_indices)}] [!] {comp[:26]:26} ({code:9} | {city[:12]}) -> Temporary network fail (will retry)")
+
+                if processed % 25 == 0:
+                    save_cache(cache)
+                    cur_em = export_and_sync_all_files(df)
+                    print(
+                        f"    [*] Checkpoint saved ({processed}/{len(pending_indices)} | Current valid emails: {cur_em:,} | +{newly_found} new)"
+                    )
 
     save_cache(cache)
-
-    # Merge enriched data into DataFrames
-    print("\n[*] Merging enriched info into final datasets...")
-    enriched_rows = []
-    coldmail_rows_with_email = []
-    coldmail_rows_no_email = []
-
-    for idx, row in df_raw.iterrows():
-        comp_name = clean_text(row.get("Cong ty", ""))
-        if is_blacklisted_company(comp_name):
-            continue
-
-        comp_code = clean_text(row.get("Company_Code", ""))
-        cache_key = comp_code if comp_code else comp_name.lower()
-        c_info = cache.get(cache_key, {})
-
-        phone = c_info.get("SDT") or clean_phone_lt(row.get("SDT", ""))
-        website = c_info.get("Website") or clean_text(row.get("Website", ""))
-        email = c_info.get("Email") or clean_email(row.get("Email", ""))
-        contact = c_info.get("Nguoi_Lien_He") or "Vadovas"
-        addr = c_info.get("Dia_Chi") or clean_text(row.get("Dia chi", ""))
-
-        # 1ENR row
-        enr_item = dict(row)
-        enr_item["SDT"] = phone
-        enr_item["Website"] = website
-        enr_item["Email"] = email
-        enr_item["Dia chi"] = addr
-        enr_item["Nguoi_Lien_He"] = contact
-        enriched_rows.append(enr_item)
-
-        # 2COL Cold Mail row
-        cat_desc = clean_text(row.get("Category", "")) or f"NACE {CATALOG_ID} {CATALOG_NAME}"
-        emp_str = clean_text(row.get("So_Nhan_Vien", ""))
-        rev_str = clean_text(row.get("Doanh_Thu", ""))
-        category_tag = f"{cat_desc} | Empl: {emp_str}" if emp_str else cat_desc
-
-        c_row = {
-            "No.": "",
-            "Công ty": comp_name,
-            "Chức danh": "Vadovas / Statybos Vadovas",
-            "Người liên hệ": contact,
-            "SĐT": phone,
-            "Liên Hệ": website if website else row.get("Detail_URL", ""),
-            "Email": email,
-            "Liên Hệ mail": f"mailto:{email}" if email else website,
-            "Địa chỉ": addr,
-            "Lương": rev_str,
-            "Ngày đăng": clean_text(row.get("Nam_Thanh_Lap", "")),
-            "Hạn tuyển": f"Darbuotojai: {emp_str}" if emp_str else "",
-            "Check gửi": "Chưa gửi",
-            "Last Subject": "",
-            "Last Body HTML": "",
-            "Trạng thái Reply": "",
-            "Lần Follow-up": "",
-            "Ngày Follow-up gần nhất": "",
-            "Mailbox đã dùng": "",
-            "Category": category_tag,
-        }
-
-        if email:
-            coldmail_rows_with_email.append(c_row)
-        else:
-            coldmail_rows_no_email.append(c_row)
-
-    combined_cold = coldmail_rows_with_email + coldmail_rows_no_email
-    for i, r in enumerate(combined_cold, start=1):
-        r["No."] = i
-
-    df_1enr = pd.DataFrame(enriched_rows)
-    df_1enr["No."] = range(1, len(df_1enr) + 1)
-    df_2col = pd.DataFrame(combined_cold, columns=COLDMAIL_COLUMNS)
-    df_ready = df_2col[df_2col["Email"] != ""].copy()
-
-    # Save and sync
-    for folder in [ROOT_DIR, CSDL_DIR, ARCHIVE_DIR]:
-        folder.mkdir(parents=True, exist_ok=True)
-        try:
-            df_1enr.to_csv(folder / OUTPUT_1ENR_PATH.name, index=False, encoding="utf-8-sig")
-            df_2col.to_csv(folder / OUTPUT_2COL_PATH.name, index=False, encoding="utf-8-sig")
-            df_ready.to_csv(folder / OUTPUT_READY_PATH.name, index=False, encoding="utf-8-sig")
-        except Exception as e:
-            print(f"[WARN] Failed to write to {folder}: {e}")
+    final_emails = export_and_sync_all_files(df)
 
     print("\n" + "=" * 80)
     print("🏆  INFO.LT ENRICHMENT COMPLETED SUCCESSFULLY!")
-    print(f"  Total companies processed  : {len(df_2col):,}")
-    print(f"  Companies with Email ready : {len(coldmail_rows_with_email):,} ({len(coldmail_rows_with_email)/len(df_2col)*100:.1f}%)")
-    print(f"  Enriched Master (1ENR)     : {OUTPUT_1ENR_PATH.name}")
+    print(f"  Total companies processed  : {len(df):,}")
+    print(f"  New Emails discovered      : +{newly_found:,}")
+    print(f"  Total companies with Email : {final_emails:,} ({final_emails/len(df)*100:.1f}%)")
+    print(f"  Master Enriched (1ENR)     : {OUTPUT_1ENR_PATH.name}")
     print(f"  Cold Mail 20-col (2COL)    : {OUTPUT_2COL_PATH.name}")
     print(f"  Only Emails Ready (READY)  : {OUTPUT_READY_PATH.name}")
     print(f"  Synced automatically to    : csdl_mlt/ & archive/lt_lithuania/")
@@ -758,20 +993,20 @@ def run_enrichment(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Enrich Lithuanian Specialised Construction data via info.lt")
-    parser.add_argument("--input", type=str, default=None, help="Input CSV path (default: LT_CNST_LTOR_0RAW.csv)")
+    parser = argparse.ArgumentParser(
+        description="Enrich Lithuanian Specialised Construction data via info.lt"
+    )
     parser.add_argument("--limit", type=int, default=None, help="Limit number of companies to enrich")
-    parser.add_argument("--start", type=int, default=0, help="Start index")
-    parser.add_argument("--workers", type=int, default=8, help="Number of concurrent worker threads")
-    parser.add_argument("--reset-cache", action="store_true", help="Reset checkpoint cache before enrichment")
+    parser.add_argument("--workers", type=int, default=6, help="Number of concurrent worker threads (default: 6)")
+    parser.add_argument("--retry-empty", action="store_true", help="Retry companies previously marked as not found")
+    parser.add_argument("--input", type=str, default=None, help="Custom input CSV path")
     args = parser.parse_args()
 
     run_enrichment(
-        input_csv=args.input,
         limit=args.limit,
-        start_idx=args.start,
         workers=args.workers,
-        reset_cache=args.reset_cache,
+        retry_empty=args.retry_empty,
+        input_file=args.input,
     )
 
 
