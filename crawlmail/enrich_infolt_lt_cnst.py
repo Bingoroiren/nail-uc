@@ -421,12 +421,25 @@ def is_clean_business_website(url_str: str) -> bool:
     return bool(low and not any(bad in low for bad in SOCIAL_OR_DIRECTORY_DOMAINS))
 
 
+def get_public_ip() -> str:
+    """Fetch current external public IP."""
+    try:
+        r = requests.get("https://api.ipify.org", timeout=4.0)
+        if r.status_code == 200 and r.text:
+            return r.text.strip()
+    except Exception:
+        pass
+    return "Unknown"
+
+
 class RateLimitController:
     """Coordinates global backoff across all worker threads when HTTP 429 occurs."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.cool_down_until = 0.0
+        self.consecutive_429 = 0
+        self.last_warned_time = 0.0
 
     def wait_if_cooling(self):
         with self.lock:
@@ -437,9 +450,23 @@ class RateLimitController:
     def trigger_cooldown(self, wait_seconds: float = 35.0):
         with self.lock:
             now = time.time()
+            self.consecutive_429 += 1
             if now >= self.cool_down_until:
                 self.cool_down_until = now + wait_seconds
-                print(f"\n[!] info.lt yeu cau gian cach (HTTP 429). Tam dung nghi {int(wait_seconds)}s de he thong tu dong ha nhiet...", flush=True)
+                cur_ip = get_public_ip()
+                print(f"\n[!] info.lt yeu cau gian cach (HTTP 429 trên IP {cur_ip}).", flush=True)
+                if self.consecutive_429 >= 2 and (now - self.last_warned_time > 60.0):
+                    self.last_warned_time = now
+                    print("=" * 80, flush=True)
+                    print(f"⚠️  PHÁT HIỆN IP HIỆN TẠI ({cur_ip}) ĐANG BỊ INFO.LT TẠM KHÓA RATE-LIMIT!", flush=True)
+                    print("   - Nguyên nhân: info.lt áp dụng cơ chế khóa IP tạm thời (30-60 phút) khi có nhiều request.", flush=True)
+                    print("   - GIẢI PHÁP TỨC THÌ: Mở Proton VPN -> Bấm 'Change Server' (hoặc chọn 1 server khác bất kỳ).", flush=True)
+                    print("   - Khi đổi server VPN xong, IP mới sẽ truy cập được info.lt ngay 100% không cần chờ đợi!", flush=True)
+                    print("=" * 80, flush=True)
+
+    def reset_cooldown(self):
+        with self.lock:
+            self.consecutive_429 = 0
 
 
 RATE_LIMITER = RateLimitController()
@@ -456,6 +483,7 @@ def fetch_infolt_html(url: str, max_retries: int = 4) -> str | None:
         try:
             r = requests.get(url, proxies=proxies, impersonate="chrome120", timeout=6.0)
             if r.status_code == 200 and len(r.text) > 800:
+                RATE_LIMITER.reset_cooldown()
                 return r.text
             if r.status_code == 429:
                 if p:
@@ -475,6 +503,7 @@ def fetch_infolt_html(url: str, max_retries: int = 4) -> str | None:
         try:
             r = requests.get(url, impersonate="chrome120", timeout=6.5)
             if r.status_code == 200 and len(r.text) > 800:
+                RATE_LIMITER.reset_cooldown()
                 return r.text
             if r.status_code == 429:
                 wait_sec = 35.0 + direct_attempt * 25.0
@@ -957,7 +986,7 @@ def run_enrichment(
 
     def process_one(task: tuple[int, str, str, str, str]):
         idx, key, comp, code, city = task
-        time.sleep(random.uniform(0.6, 1.4))
+        time.sleep(random.uniform(1.8, 3.2))
         res = search_and_enrich_from_infolt(code, comp)
         return idx, key, comp, code, city, res
 
@@ -1037,7 +1066,7 @@ def main() -> None:
         description="Enrich Lithuanian Specialised Construction data via info.lt"
     )
     parser.add_argument("--limit", type=int, default=None, help="Limit number of companies to enrich")
-    parser.add_argument("--workers", type=int, default=3, help="Number of concurrent worker threads (default: 3)")
+    parser.add_argument("--workers", type=int, default=2, help="Number of concurrent worker threads (default: 2)")
     parser.add_argument("--retry-empty", action="store_true", help="Retry companies previously marked as not found")
     parser.add_argument("--input", type=str, default=None, help="Custom input CSV path")
     args = parser.parse_args()
