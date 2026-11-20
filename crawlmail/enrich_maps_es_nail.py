@@ -581,7 +581,35 @@ async def run_enrichment(headless: bool = False, limit: int = 0, reset_cache: bo
         except Exception:
             cache = {}
 
-    target_list = missing_indices if limit == 0 else missing_indices[:limit]
+    # Đồng bộ dữ liệu đã có từ cache vào dataframe trước
+    cached_sync_emails = 0
+    pending_indices = []
+    for idx in missing_indices:
+        comp = str(df.at[idx, name_col]).strip()
+        cache_key = comp.lower()
+        if cache_key in cache:
+            c = cache[cache_key]
+            if c.get('Email'):
+                df.at[idx, 'Email'] = c['Email']
+                df.at[idx, 'Liên Hệ mail'] = f"mailto:{c['Email']}"
+                cached_sync_emails += 1
+            if c.get('Website') and not df.at[idx, web_col]:
+                df.at[idx, web_col] = c['Website']
+                df.at[idx, 'Liên Hệ'] = c['Website']
+            if c.get('Phone') and not df.at[idx, phone_col]:
+                df.at[idx, phone_col] = c['Phone']
+        else:
+            pending_indices.append(idx)
+
+    print(f"[*] Đã xử lý trong cache             : {len(cache):,} tiệm (+{cached_sync_emails} email đồng bộ)")
+    print(f"[*] THỰC SỰ CẦN LÀM GIÀU TIẾP (Chưa quét): {len(pending_indices):,} tiệm\n")
+
+    if not pending_indices:
+        print("[+] 100% tiệm nail đã được xử lý qua! Hoàn tất xuất file.")
+        save_and_reorder_files(df, RAW_CSV_PATH, ENR1_CSV_PATH, COL2_CSV_PATH, READY_CSV_PATH)
+        return
+
+    target_list = pending_indices if limit == 0 else pending_indices[:limit]
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -628,22 +656,26 @@ async def run_enrichment(headless: bool = False, limit: int = 0, reset_cache: bo
             if any(bad in curr_web.lower() for bad in ['nailsfeed.com/profile', 'dockialabs.com']):
                 curr_web = ""
 
-            # 1. Kiểm tra Checkpoint cache
-            if not found_email and cache.get(cache_key, {}).get('Email'):
-                found_email = cache[cache_key]['Email']
-                df.at[idx, 'Email'] = found_email
-                df.at[idx, 'Liên Hệ mail'] = f"mailto:{found_email}"
-                rescued_emails += 1
-
-            # 2. Nếu đã có Website riêng sẵn -> Quét sâu website trước
-            if curr_web and curr_web != 'nan' and not any(bad in curr_web.lower() for bad in BLACKLIST_DOMAINS) and not found_email:
+            # 1. Nếu đã có Website riêng sẵn -> Quét sâu website trước
+            if curr_web and curr_web != 'nan' and not any(bad in curr_web.lower() for bad in BLACKLIST_DOMAINS):
                 found_email = crawl_site_for_emails(curr_web, city)
                 if found_email:
                     df.at[idx, 'Email'] = found_email
                     df.at[idx, 'Liên Hệ mail'] = f"mailto:{found_email}"
                     rescued_emails += 1
+                    cache[cache_key] = {
+                        'Phone': str(df.at[idx, phone_col]),
+                        'Website': curr_web,
+                        'Email': found_email
+                    }
+                    print(f"[{processed:04d}/{len(target_list)}] [+] (DIRECT WEB) {comp[:24]:24} | Email: {found_email}")
+                    if processed % 5 == 0:
+                        with open(CACHE_PATH, 'w', encoding='utf-8') as f:
+                            json.dump(cache, f, ensure_ascii=False, indent=2)
+                        save_and_reorder_files(df, RAW_CSV_PATH, ENR1_CSV_PATH, COL2_CSV_PATH, READY_CSV_PATH)
+                    continue
 
-            # 3. Nếu chưa có Web hoặc chưa tìm được Email -> Tìm Google Maps
+            # 2. Nếu chưa có Web hoặc chưa tìm được Email -> Tìm Google Maps
             matched = False
             gmap_web = None
             gmap_phone = None
