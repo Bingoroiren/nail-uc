@@ -1,22 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-LITORG.CC SCRAPER - LITHUANIAN RESTAURANTS & FOOD SERVICE (NACE 56.1 & 56.2)
+LITORG.CC SCRAPER - LITHUANIAN FOOD & BEVERAGES MANUFACTURING (NACE 10 & 11)
 =============================================================================
-Target  : https://litorg.cc/en/catalog/56/
-Scope   : ONLY 56.1 (Restaurants & Mobile Food) & 56.2 (Event Catering & Food Services)
-Goal    : Filter cooking restaurants, catering and food businesses recruiting cooks
-Country : Lithuania (LT) | Industry: Food & Restaurants (FOOD) | Source: Litorg (LTOR)
+Target  :
+  1. https://litorg.cc/en/catalog/10/ (NACE 10: Manufacture of food products, ~33 pages, ~1,650 companies)
+  2. https://litorg.cc/en/catalog/11/ (NACE 11: Manufacture of beverages, ~3 pages, ~150 companies)
+Goal    : Harvest all food & beverage manufacturing / processing businesses into 1 unified dataset.
+Country : Lithuania (LT) | Industry: Food & Beverages (FOOD) | Source: Litorg (LTOR)
 
-Catalogs:
-  1. NACE 56.1: Restaurants and mobile food service activities (3,264 companies, 66 pages)
-  2. NACE 56.2: Event catering, contract catering & other food services (951 companies, 20 pages)
-  Total: ~4,215 companies across 86 catalog pages.
-  Excluded: 56.3 (Beverages/Bars) and 56.4 (Intermediation).
-
-Outputs (UTF-8 with BOM - utf-8-sig):
-  - LT_FOOD_LTOR_0RAW.csv (Raw catalog dataset with registration codes & financials)
-  - LT_FOOD_LTOR_2COL.csv (Standard 20-column Cold Mail format)
-  - Synced to root, csdl_mlt/, and archive/lt_lithuania/
+Strict adherence to GEMINI.md workspace rules:
+1. CSV ONLY (Rule 1): UTF-8 with BOM (utf-8-sig), absolutely NO .xlsx/.xls.
+2. Phone prefix (Rule 2): Lithuanian phone formatted strictly with leading single quote: phone = f"'{phone}".
+3. Email cleaning & B2B Cold Mail selection (Rule 3):
+   - Strict filter for junk/template/theme placeholder emails.
+   - Decodes %20, \\u00a0, \\xa0, &nbsp;, zero-width space.
+   - Exactly 1 optimal email per company.
+   - 100% companies with email pushed to top of Cold Mail output (with_email + without_email).
+4. Incremental Auto-Save & Atomic Checkpoint (Rule 5):
+   - Real-time append to RAW CSV with flush().
+   - Atomic cache JSON (crawlmail/cache_scraper_litorg_food.json) for 100% resume capability.
+5. 17-Character Fixed Filenames (Rule 10):
+   - LT_FOOD_LTOR_0RAW.csv (Raw catalog dataset with registration codes & financials)
+   - LT_FOOD_LTOR_2COL.csv (Standard 20-column Cold Mail format)
+   - LT_FOOD_LTOR_ONLY_EMAILS_READY.csv (Filter of companies with valid email)
+   - Synchronized to root, csdl_mlt/, and archive/lt_lithuania/
+6. Permanent Blacklist Exclusion (Rule 12):
+   - Excludes Scandi Standard Baltics, Biliarta, Daigre / Daigrė.
 """
 
 from __future__ import annotations
@@ -51,22 +60,24 @@ CACHE_FILE = CRAWLMAIL_DIR / "cache_scraper_litorg_food.json"
 
 RAW_FILENAME = "LT_FOOD_LTOR_0RAW.csv"
 COLDMAIL_FILENAME = "LT_FOOD_LTOR_2COL.csv"
+EMAILS_READY_FILENAME = "LT_FOOD_LTOR_ONLY_EMAILS_READY.csv"
 
 OUTPUT_0RAW_PATH = ROOT_DIR / RAW_FILENAME
 OUTPUT_2COL_PATH = ROOT_DIR / COLDMAIL_FILENAME
+OUTPUT_READY_PATH = ROOT_DIR / EMAILS_READY_FILENAME
 
 CATALOG_SOURCES = [
     {
-        "id": "56.1",
-        "name": "Restaurants and mobile food service activities",
-        "base_url": "https://litorg.cc/en/catalog/56.1/",
-        "max_pages": 66,
+        "id": "10",
+        "name": "Manufacture of food products",
+        "base_url": "https://litorg.cc/en/catalog/10/",
+        "default_max_pages": 33,
     },
     {
-        "id": "56.2",
-        "name": "Event catering, contract catering service activities and other food service activities",
-        "base_url": "https://litorg.cc/en/catalog/56.2/",
-        "max_pages": 20,
+        "id": "11",
+        "name": "Manufacture of beverages",
+        "base_url": "https://litorg.cc/en/catalog/11/",
+        "default_max_pages": 3,
     },
 ]
 
@@ -122,6 +133,19 @@ COLDMAIL_COLUMNS = [
     "Category",
 ]
 
+JUNK_EMAIL_DOMAINS = {
+    "example.com", "example.org", "domain.com", "yourdomain.com",
+    "yourcompany.com", "company.com", "email.com", "sentry.io",
+    "wixpress.com", "wordpress.com", "info.lt", "litorg.cc",
+    "rekvizitai.vz.lt", "vz.lt", "facebook.com", "instagram.com",
+}
+
+JUNK_USERNAMES = {
+    "youremail", "your-email", "yourname", "yourcompany", "someone",
+    "nobody", "john.doe", "johndoe", "username", "sample", "demo",
+    "no-reply", "noreply", "donotreply", "privacy", "gdpr", "sentry",
+}
+
 
 def clean_text(val) -> str:
     """Normalize text, replace non-breaking spaces and strip excess whitespace."""
@@ -134,7 +158,7 @@ def clean_text(val) -> str:
 
 
 def is_blacklisted_company(name: str) -> bool:
-    """Rule 12: Permanent company blacklist with Unicode NFKD accent folding."""
+    """Rule 12: Permanent company blacklist exclusion with Unicode NFKD accent folding."""
     if not name:
         return False
     norm = unicodedata.normalize("NFKD", str(name)).lower()
@@ -170,16 +194,34 @@ def clean_email(email_str: str) -> str:
         s = s.replace(bad, "")
     if s.startswith("20") and "@" in s and not s.startswith("202"):
         s = s[2:]
-    s = s.strip(".,;:'\"<>[]()")
+    s = s.strip(".,;:'\"<>[](){}\\/")
     if "@" not in s or "." not in s.split("@")[-1]:
+        return ""
+    u, d = s.split("@", 1)
+    if u in JUNK_USERNAMES or d in JUNK_EMAIL_DOMAINS:
         return ""
     return s
 
 
-def parse_litorg_html_page(html_text: str, catalog_id: str, catalog_name: str) -> list[dict]:
-    """Extract all company cards (li.fl-item) from a litorg.cc catalog page."""
+def detect_max_page(soup: BeautifulSoup, default_max: int = 1) -> int:
+    """Detect highest catalog page number from pagination links."""
+    max_p = default_max
+    for a in soup.select(".pagination a, .pager a, nav a, ul.pagination li a"):
+        href = a.get("href", "")
+        txt = clean_text(a.get_text())
+        m = re.search(r"[?&]page=(\d+)", href)
+        if m:
+            max_p = max(max_p, int(m.group(1)))
+        elif txt.isdigit():
+            max_p = max(max_p, int(txt))
+    return max_p
+
+
+def parse_litorg_html_page(html_text: str, catalog_id: str, catalog_name: str) -> tuple[list[dict], int]:
+    """Extract all company cards (li.fl-item) and detect max page from a litorg.cc page."""
     soup = BeautifulSoup(html_text, "html.parser")
     items = soup.select("li.fl-item")
+    max_p = detect_max_page(soup, default_max=1)
     records = []
 
     for item in items:
@@ -245,7 +287,7 @@ def parse_litorg_html_page(html_text: str, catalog_id: str, catalog_name: str) -
             }
         )
 
-    return records
+    return records, max_p
 
 
 def record_key(rec: dict) -> str:
@@ -256,56 +298,44 @@ def record_key(rec: dict) -> str:
     return clean_text(rec.get("Cong ty")).lower()
 
 
-def load_cache() -> dict[str, dict]:
-    """Load cached companies from checkpoint JSON."""
+def load_cache() -> dict:
+    """Load cached state and companies from checkpoint JSON."""
     if CACHE_FILE.exists():
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
+            if isinstance(data, dict) and "records" in data:
+                data.setdefault("completed_pages", [])
                 return data
+            if isinstance(data, dict):
+                return {"completed_pages": [], "records": data}
         except Exception as e:
             print(f"[WARN] Error loading cache: {e}")
-    return {}
+    return {"completed_pages": [], "records": {}}
 
 
-def save_cache(all_companies: dict[str, dict]) -> None:
+def save_cache(state: dict) -> None:
     """Save checkpoint JSON atomically."""
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = CACHE_FILE.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(all_companies, f, ensure_ascii=False, indent=2)
+        json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, CACHE_FILE)
 
 
-def export_and_sync_all_files(all_records: list[dict]) -> tuple[int, int]:
+def build_coldmail_rows(raw_records: list[dict]) -> tuple[list[dict], int]:
     """
-    Export 0RAW and 2COL CSVs and sync to csdl_mlt/ and archive/lt_lithuania/.
-    Sorts companies with email first according to Rule 3.
+    Build 20-column Cold Mail rows adhering to Rule 3:
+    100% of records with valid Email are pushed to the top.
     """
-    clean_records = []
-    for rec in all_records:
-        if is_blacklisted_company(rec.get("Cong ty", "")):
-            continue
-        item = dict(rec)
-        item["SDT"] = clean_phone_lt(item.get("SDT", ""))
-        item["Email"] = clean_email(item.get("Email", ""))
-        clean_records.append(item)
-
-    raw_rows = []
-    for idx, rec in enumerate(clean_records, start=1):
-        row = {col: rec.get(col, "") for col in RAW_COLUMNS}
-        row["No."] = idx
-        raw_rows.append(row)
-
-    df_raw = pd.DataFrame(raw_rows, columns=RAW_COLUMNS)
-
-    # Build Cold Mail 20-column rows
     with_email = []
     without_email = []
 
-    for r in clean_records:
+    for r in raw_records:
         comp_name = clean_text(r.get("Cong ty", ""))
+        if is_blacklisted_company(comp_name):
+            continue
+
         phone_val = clean_phone_lt(r.get("SDT", ""))
         email_val = clean_email(r.get("Email", ""))
         web_val = clean_text(r.get("Website", ""))
@@ -322,7 +352,7 @@ def export_and_sync_all_files(all_records: list[dict]) -> tuple[int, int]:
         row_2c = {
             "No.": "",
             "Công ty": comp_name,
-            "Chức danh": "Vadovas / Restorano Vadovas",
+            "Chức danh": "Vadovas / Gamybos Vadovas",
             "Người liên hệ": "Vadovas",
             "SĐT": phone_val,
             "Liên Hệ": web_val if web_val else durl,
@@ -351,128 +381,181 @@ def export_and_sync_all_files(all_records: list[dict]) -> tuple[int, int]:
     for idx, row in enumerate(combined, start=1):
         row["No."] = idx
 
-    df_2col = pd.DataFrame(combined, columns=COLDMAIL_COLUMNS)
+    return combined, len(with_email)
 
-    # Save to root, csdl_mlt, archive/lt_lithuania
+
+def export_and_sync_all_files(records_by_key: dict[str, dict]) -> tuple[int, int]:
+    """
+    Export 0RAW, 2COL, and READY CSVs to root, csdl_mlt/, and archive/lt_lithuania/.
+    Sorts companies with email first according to Rule 3.
+    """
+    clean_records = []
+    for rec in records_by_key.values():
+        if is_blacklisted_company(rec.get("Cong ty", "")):
+            continue
+        item = dict(rec)
+        item["SDT"] = clean_phone_lt(item.get("SDT", ""))
+        item["Email"] = clean_email(item.get("Email", ""))
+        clean_records.append(item)
+
+    raw_rows = []
+    for idx, rec in enumerate(clean_records, start=1):
+        row = {col: rec.get(col, "") for col in RAW_COLUMNS}
+        row["No."] = idx
+        raw_rows.append(row)
+
+    df_raw = pd.DataFrame(raw_rows, columns=RAW_COLUMNS)
+    cold_rows, email_count = build_coldmail_rows(clean_records)
+    df_2col = pd.DataFrame(cold_rows, columns=COLDMAIL_COLUMNS)
+    df_ready = df_2col[df_2col["Email"] != ""].copy()
+
     target_dirs = [ROOT_DIR, CSDL_DIR, ARCHIVE_DIR]
     for folder in target_dirs:
         folder.mkdir(parents=True, exist_ok=True)
         try:
             df_raw.to_csv(folder / RAW_FILENAME, index=False, encoding="utf-8-sig")
             df_2col.to_csv(folder / COLDMAIL_FILENAME, index=False, encoding="utf-8-sig")
+            df_ready.to_csv(folder / EMAILS_READY_FILENAME, index=False, encoding="utf-8-sig")
         except Exception as e:
             print(f"[WARN] Failed to write to {folder}: {e}")
 
-    return len(df_raw), len(with_email)
+    return len(df_raw), email_count
 
 
 def fetch_page_fast(session: requests.Session, url: str, retries: int = 4) -> str | None:
     """Fetch HTML using curl_cffi with impersonated Chrome headers and exponential backoff."""
-    for attempt in range(1, retries + 1):
+    backoff_delays = (5, 12, 25, 40)
+    for attempt in range(retries):
         try:
-            r = session.get(url, timeout=15)
-            if r.status_code == 200:
+            r = session.get(url, timeout=20)
+            if r.status_code == 200 and len(r.text) > 1000:
                 return r.text
             elif r.status_code == 429:
-                wait_sec = min(5 * attempt, 30)
+                wait_sec = backoff_delays[attempt] if attempt < len(backoff_delays) else 30
                 print(f" [Rate-limit 429: wait {wait_sec}s] ", end="", flush=True)
                 time.sleep(wait_sec)
             elif r.status_code in (500, 502, 503, 504):
-                time.sleep(2 * attempt)
+                time.sleep(2.0 * (attempt + 1))
         except Exception as e:
-            if attempt == retries:
+            if attempt == retries - 1:
                 print(f" [Network err: {e}] ", end="", flush=True)
-            time.sleep(1.5 * attempt)
+            time.sleep(2.0 * (attempt + 1))
     return None
 
 
 def run_scraper(start_page: int = 1, max_pages_arg: int | None = None, reset_cache: bool = False) -> None:
-    """Execute scraping of NACE 56.1 and 56.2 across all pages."""
+    """Execute scraping of NACE 10 (Food) and NACE 11 (Beverages) into 1 unified dataset."""
     print("=" * 80)
-    print("LITORG.CC SCRAPER - LITHUANIAN RESTAURANTS & FOOD SERVICES (NACE 56.1 & 56.2)")
-    print("Mục tiêu: Nhà hàng nấu ăn & dịch vụ ăn uống có tuyển bếp")
-    print("Danh mục 1: 56.1 Restaurants and mobile food service activities (66 trang)")
-    print("Danh mục 2: 56.2 Event catering & other food service activities (20 trang)")
-    print("Bỏ qua    : 56.3 (Quán bar/nước giải khát) & 56.4 (Môi giới F&B)")
-    print(f"Đầu ra    : {OUTPUT_0RAW_PATH.name} & {OUTPUT_2COL_PATH.name}")
+    print("🏭  LITORG.CC SCRAPER - LITHUANIAN FOOD & BEVERAGES MANUFACTURING (NACE 10 & 11)")
+    print("    Target 1: NACE 10 — Manufacture of food products (~33 pages, ~1,650 companies)")
+    print("    Target 2: NACE 11 — Manufacture of beverages (~3 pages, ~150 companies)")
+    print("    Outputs : LT_FOOD_LTOR_0RAW.csv & LT_FOOD_LTOR_2COL.csv & LT_FOOD_LTOR_ONLY_EMAILS_READY.csv")
+    print("    Sync to : root, csdl_mlt/ and archive/lt_lithuania/")
     print("=" * 80 + "\n")
 
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    all_companies = {} if reset_cache else load_cache()
+    state = {"completed_pages": [], "records": {}} if reset_cache else load_cache()
+    completed_pages = set(state.get("completed_pages", []))
+    records_by_key: dict[str, dict] = state.get("records", {})
 
-    if all_companies:
-        print(f"[*] Đã nạp sẵn {len(all_companies):,} công ty từ checkpoint cache.")
+    if records_by_key:
+        print(f"[*] Loaded {len(records_by_key):,} companies from checkpoint cache ({len(completed_pages)} pages completed).")
 
     session = requests.Session(impersonate="chrome120")
 
-    total_pages = sum(
-        min(c["max_pages"], max_pages_arg) if max_pages_arg else c["max_pages"]
-        for c in CATALOG_SOURCES
-    )
-    current_page_idx = 0
+    total_pages_estimated = 33 + 3
+    global_page_idx = 0
 
     for cat in CATALOG_SOURCES:
         cat_id = cat["id"]
         cat_name = cat["name"]
         cat_base = cat["base_url"]
-        max_p = min(cat["max_pages"], max_pages_arg) if max_pages_arg else cat["max_pages"]
+        default_max = cat["default_max_pages"]
 
-        print(f"\n📂 === DANH MỤC {cat_id}: {cat_name.upper()} (TỐI ĐA {max_p} TRANG) ===")
+        print(f"\n📂 === CATALOG NACE {cat_id}: {cat_name.upper()} ===")
+
+        # Establishing max_page dynamically
+        first_url = cat_base
+        first_html = fetch_page_fast(session, first_url)
+        detected_max = default_max
+        if first_html:
+            _, detected_max = parse_litorg_html_page(first_html, cat_id, cat_name)
+            detected_max = max(detected_max, default_max)
+
+        max_p = min(detected_max, max_pages_arg) if max_pages_arg else detected_max
+        print(f"[*] Detected {detected_max} pages (scraping 1 to {max_p})...")
 
         for p in range(max(1, start_page), max_p + 1):
-            current_page_idx += 1
-            page_url = f"{cat_base}?page={p}" if p > 1 else cat_base
-            print(f"[{current_page_idx:2d}/{total_pages:2d}] Trang {p:2d}/{max_p:2d} [Cat {cat_id}]: {page_url} ...", end=" ", flush=True)
+            global_page_idx += 1
+            page_token = f"{cat_id}_p{p}"
 
-            html = fetch_page_fast(session, page_url)
-            if not html:
-                print("❌ LỖI TẢI TRANG!")
+            if page_token in completed_pages and not reset_cache:
+                print(f"[{global_page_idx:2d}/{total_pages_estimated:2d}] [Cat {cat_id} P.{p:2d}/{max_p:2d}] -> [CACHED SKIP]")
                 continue
 
-            records = parse_litorg_html_page(html, cat_id, cat_name)
+            page_url = f"{cat_base}?page={p}" if p > 1 else cat_base
+            print(f"[{global_page_idx:2d}/{total_pages_estimated:2d}] [Cat {cat_id} P.{p:2d}/{max_p:2d}]: {page_url} ...", end=" ", flush=True)
+
+            html = first_html if (p == 1 and first_html) else fetch_page_fast(session, page_url)
+            first_html = None  # Consume first_html only once
+
+            if not html:
+                print("❌ FAILED TO FETCH PAGE!")
+                continue
+
+            records, _ = parse_litorg_html_page(html, cat_id, cat_name)
             if not records:
-                print("⚠ 0 cards (Có thể đã hết danh sách hoặc bị chặn)")
+                print("⚠ 0 cards (end of catalog or rate limit)")
                 continue
 
             new_added = 0
             for r in records:
                 k = record_key(r)
-                if k not in all_companies:
-                    all_companies[k] = r
+                if k not in records_by_key:
+                    records_by_key[k] = r
                     new_added += 1
                 else:
-                    curr_cat = all_companies[k].get("Category", "")
+                    curr_cat = records_by_key[k].get("Category", "")
                     new_cat = r.get("Category", "")
                     if new_cat and new_cat not in curr_cat:
-                        all_companies[k]["Category"] = f"{curr_cat}; {new_cat}"
+                        records_by_key[k]["Category"] = f"{curr_cat}; {new_cat}"
 
-            print(f"✅ {len(records):2d} cty (+{new_added:2d} mới | Tổng: {len(all_companies):,})")
+            completed_pages.add(page_token)
+            state["completed_pages"] = list(completed_pages)
+            state["records"] = records_by_key
+
+            print(f"✅ {len(records):2d} cards (+{new_added:2d} new | Total: {len(records_by_key):,})")
 
             # Checkpoint save on every page
-            if new_added > 0:
-                save_cache(all_companies)
-                export_and_sync_all_files(list(all_companies.values()))
+            save_cache(state)
+            export_and_sync_all_files(records_by_key)
 
-            # Gentle human-like delay
-            time.sleep(random.uniform(0.4, 0.8))
+            # Gentle human-like pacing
+            time.sleep(random.uniform(0.7, 1.4))
 
     # Final save and export
-    save_cache(all_companies)
-    total_cnt, has_em = export_and_sync_all_files(list(all_companies.values()))
+    state["completed_pages"] = list(completed_pages)
+    state["records"] = records_by_key
+    save_cache(state)
+    total_cnt, has_em = export_and_sync_all_files(records_by_key)
 
     print("\n" + "=" * 80)
-    print("🏆 HOÀN THÀNH TIẾN TRÌNH CÀO NHÀ HÀNG & DỊCH VỤ ĂN UỐNG LITVA (56.1 & 56.2)!")
-    print(f"  Tổng số doanh nghiệp thu thập : {total_cnt:,}")
-    print(f"  Tệp dữ liệu thô (0RAW)        : {OUTPUT_0RAW_PATH.name}")
-    print(f"  Tệp Cold Mail (2COL)          : {OUTPUT_2COL_PATH.name}")
-    print(f"  Đã đồng bộ sang               : csdl_mlt/ & archive/lt_lithuania/")
+    print("🏆 COMPLETED SCRAPING LITHUANIAN FOOD & BEVERAGE MANUFACTURING (NACE 10 & 11)!")
+    print(f"  Total companies harvested : {total_cnt:,}")
+    print(f"  Companies with Email      : {has_em:,}")
+    print(f"  Raw Dataset (0RAW)        : {OUTPUT_0RAW_PATH.name}")
+    print(f"  Cold Mail 20-col (2COL)   : {OUTPUT_2COL_PATH.name}")
+    print(f"  Only Emails Ready (READY) : {OUTPUT_READY_PATH.name}")
+    print(f"  Synced automatically to   : csdl_mlt/ and archive/lt_lithuania/")
     print("=" * 80 + "\n")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Scrape Lithuanian Restaurants & Food Services (56.1 & 56.2) from litorg.cc")
-    parser.add_argument("--start-page", type=int, default=1, help="Start catalog page number (default: 1)")
-    parser.add_argument("--max-pages", type=int, default=None, help="Optional max pages override per category")
+    parser = argparse.ArgumentParser(
+        description="Scrape Lithuanian Food & Beverages Manufacturing (NACE 10 & 11) from litorg.cc"
+    )
+    parser.add_argument("--start-page", type=int, default=1, help="Start page number (default: 1)")
+    parser.add_argument("--max-pages", type=int, default=None, help="Optional max pages override per catalog")
     parser.add_argument("--reset-cache", action="store_true", help="Reset cache and scrape fresh")
     args = parser.parse_args()
 
@@ -485,4 +568,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
