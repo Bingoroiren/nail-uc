@@ -64,6 +64,8 @@ OUTPUT_2COL_PATH = ROOT_DIR / COLDMAIL_FILENAME
 OUTPUT_READY_PATH = ROOT_DIR / EMAILS_READY_FILENAME
 
 CACHE_LISTING_FILE = CRAWLMAIL_DIR / "listing_rekvizitai_farm.json"
+CACHE_LISTING_STATE_FILE = CRAWLMAIL_DIR / "listing_rekvizitai_farm_state.json"
+CACHE_LISTING_DONE_FLAG = CRAWLMAIL_DIR / "listing_rekvizitai_farm_done.flag"
 CACHE_DETAIL_FILE = CRAWLMAIL_DIR / "cache_scraper_rekvizitai_farm.json"
 
 BASE_URL = (
@@ -331,29 +333,41 @@ async def wait_for_human_verification(page) -> bool:
 
 def parse_listing_card(c) -> dict | None:
     """Extract card info from listing page without navigating."""
-    title_a = c.select_one('a.company-title, a.title, a[href*="/imone/"]')
+    title_a = c.select_one("a.company-title")
+    if not title_a:
+        title_a = c.select_one("a[href*='/company/'], a[href*='/imone/']")
     if not title_a:
         return None
-    name_card = clean_text(title_a.get_text(" ", strip=True).replace('"', "").replace("„", "").replace("“", ""))
+
+    # Title attribute on Rekvizitai contains the official full legal name (e.g. "Milviteka, UAB")
+    name_attr = title_a.get("title", "")
+    name_text = title_a.get_text(" ", strip=True)
+    raw_name = name_attr if (name_attr and len(name_attr) >= len(name_text)) else name_text
+    name_card = clean_text(raw_name.replace('"', "").replace("„", "").replace("“", ""))
     if not name_card or is_blacklisted_company(name_card):
         return None
 
     href = title_a.get("href", "")
-    if not href or "/imone/" not in href:
+    if not href:
+        return None
+    # Ensure href belongs to Rekvizitai
+    if "rekvizitai.vz.lt" not in href and not href.startswith("/"):
+        return None
+    if "/company/" not in href and "/imone/" not in href:
         return None
     full_detail = href if href.startswith("http") else f"https://rekvizitai.vz.lt{href}"
 
     card_text = c.get_text(" | ", strip=True)
 
     code = ""
-    m_code = re.search(r"kodas\s*[:\s]*(\d{7,10})", card_text, re.I)
+    m_code = re.search(r"(?:kodas|code)\s*[:\s]*(\d{7,10})", card_text, re.I)
     if not m_code:
         m_code = re.search(r"\b(\d{9})\b", card_text)
     if m_code:
         code = m_code.group(1)
 
     phone = ""
-    m_phone = re.search(r"(?:Tel\.?|Mob\.?|Telefonas)\s*[:\s]*([0-9\s()+-]+)", card_text, re.I)
+    m_phone = re.search(r"(?:Tel\.?|Mob\.?|Telefonas|Phone)\s*[:\s]*([0-9\s()+-]+)", card_text, re.I)
     if m_phone:
         phone = clean_phone_lt(m_phone.group(1))
 
@@ -610,24 +624,35 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
             # =====================================================================
             # PHASE 1: HARVEST ALL LISTINGS VIA DOM PAGINATION CLICK
             # =====================================================================
-            if len(listings) < 100:
+            phase1_done = CACHE_LISTING_DONE_FLAG.exists() and len(listings) >= 50 and not reset_cache
+            if not phase1_done:
                 print("\n" + "=" * 80)
                 print("📑 PHASE 1: THU THẬP THẺ DOANH NGHIỆP QUA CHROME THẬT (DOM CLICK)")
                 print("=" * 80)
 
-                # Kiểm tra xem trang đã ở Rekvizitai chưa, nếu chưa thì chuyển đến
+                saved_state = {}
+                if not reset_cache and CACHE_LISTING_STATE_FILE.exists():
+                    try:
+                        with open(CACHE_LISTING_STATE_FILE, "r", encoding="utf-8") as f:
+                            saved_state = json.load(f)
+                    except Exception:
+                        pass
+
+                resume_page = saved_state.get("current_page", 1) if not reset_cache else 1
+                current_page = max(start_page, resume_page)
+                max_page = max_pages_arg if max_pages_arg else saved_state.get("max_page", 116)
+                consecutive_empty = 0
+
+                # Chuyển đến đúng trang bắt đầu
+                target_url = f"https://rekvizitai.vz.lt/en/companies/agriculture_services/{current_page}/?industry=100152491"
                 curr_url = page.url or ""
-                if "agriculture_services" not in curr_url:
-                    await page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+                if f"/agriculture_services/{current_page}/" not in curr_url:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
 
                 print("[+] Đang kiểm tra xác thực Cloudflare trên Google Chrome...")
                 await wait_for_human_verification(page)
                 print("[✔] Đã vượt qua Cloudflare thành công! Bắt đầu thu thập danh sách...")
                 await asyncio.sleep(1.0)
-
-                current_page = 1
-                max_page = 50
-                consecutive_empty = 0
 
                 while current_page <= max_page:
                     await wait_for_human_verification(page)
@@ -640,11 +665,15 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
                         href = a.get("href", "")
                         m_p = re.search(r"/agriculture_services/(\d+)/", href)
                         if m_p:
-                            max_page = max(max_page, int(m_p.group(1)))
+                            det_max = int(m_p.group(1))
+                            max_page = det_max if not max_pages_arg else min(det_max, max_pages_arg)
                         elif txt.isdigit():
-                            max_page = max(max_page, int(txt))
+                            det_max = int(txt)
+                            max_page = det_max if not max_pages_arg else min(det_max, max_pages_arg)
 
-                    cards = soup.select(".company-info-wr, .company, [class*='firm'], .firm-item")
+                    cards = soup.select(".company-info-wr")
+                    if not cards:
+                        cards = soup.select(".company")
                     new_in_page = 0
                     for c in cards:
                         card_data = parse_listing_card(c)
@@ -660,6 +689,8 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
 
                     with open(CACHE_LISTING_FILE, "w", encoding="utf-8") as f:
                         json.dump(listings, f, ensure_ascii=False, indent=2)
+                    with open(CACHE_LISTING_STATE_FILE, "w", encoding="utf-8") as f:
+                        json.dump({"current_page": current_page, "max_page": max_page, "total": len(listings)}, f, indent=2)
 
                     if new_in_page == 0:
                         consecutive_empty += 1
@@ -675,9 +706,13 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
 
                     # LẬT TRANG TIẾP THEO BẰNG CLICK DOM (KHÔNG DÙNG GOTO ĐỂ TRÁNH TURNSTILE)
                     next_page_num = current_page + 1
-                    next_link = await page.query_selector(f"a[href*='/agriculture_services/{next_page_num}/']")
+                    next_link = await page.query_selector(f"a.page-link[href*='/agriculture_services/{next_page_num}/'], a[href*='/agriculture_services/{next_page_num}/']")
+                    if not next_link:
+                        next_link = await page.query_selector("a.page-link.arrows[title='Next page'], a.next")
+
                     if next_link:
                         try:
+                            await next_link.scroll_into_view_if_needed()
                             await next_link.click()
                             await page.wait_for_timeout(2500)
                         except Exception:
@@ -685,20 +720,17 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
                             await page.goto(next_url, wait_until="domcontentloaded", timeout=30000)
                             await wait_for_human_verification(page)
                     else:
-                        next_btn = await page.query_selector("a.next, .pagination a:has-text('›'), .pages a:has-text('›')")
-                        if next_btn:
-                            try:
-                                await next_btn.click()
-                                await page.wait_for_timeout(2500)
-                            except Exception:
-                                break
-                        else:
-                            print("[*] Không còn nút trang tiếp theo.")
-                            break
+                        print("[*] Không còn nút trang tiếp theo.")
+                        break
 
                     current_page += 1
 
+                with open(CACHE_LISTING_DONE_FLAG, "w", encoding="utf-8") as f:
+                    f.write(f"done at page {current_page}, total {len(listings)}\n")
+
                 print(f"\n[✔] HOÀN TẤT BƯỚC 1: Đã thu thập {len(listings):,} công ty vào {CACHE_LISTING_FILE.name}!\n")
+            else:
+                print(f"\n[✔] BƯỚC 1 ĐÃ HOÀN TẤT TRƯỚC ĐÓ: Đã có sẵn {len(listings):,} công ty trong cache. Bỏ qua Phase 1!\n")
 
             # =====================================================================
             # PHASE 2: DETAIL ENRICHMENT & WEBSITE B2B EMAIL SCANNING
@@ -777,18 +809,40 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
                             employees = clean_text(v)
                         elif any(x in k for x in ["atlyginim", "wage", "salary"]):
                             wage = clean_text(v)
+                        elif any(x in k for x in ["el. pašt", "el. past", "el.past", "e-mail", "email"]):
+                            em_a = td_val.find("a", href=True)
+                            if em_a and "mailto:" in em_a["href"]:
+                                email = clean_email(em_a["href"].replace("mailto:", "").split("?")[0])
+                            else:
+                                email = clean_email(v)
+
+                    # Tìm kiếm thêm email trực tiếp từ mã nguồn trang Rekvizitai
+                    if not email:
+                        for m in re.findall(r'href=["\']mailto:([^"?\'>]+)', detail_html, re.I):
+                            em = clean_email(m.split("?")[0])
+                            if em and not any(j in em.lower() for j in JUNK_EMAIL_DOMAINS):
+                                email = em
+                                break
+
+                    if not email:
+                        for cf in re.findall(r'data-cfemail=["\']([a-fA-F0-9]+)["\']', detail_html):
+                            em = decode_cf(cf)
+                            if em and not any(j in em.lower() for j in JUNK_EMAIL_DOMAINS):
+                                email = em
+                                break
 
                 except Exception as e:
                     print(f"Err detail: {e} | ", end="", flush=True)
 
-                # Quét Email B2B từ Website chính thức
-                if web:
+                # Quét Email B2B từ Website chính thức nếu trang Rekvizitai chưa có mail
+                if not email and web:
                     email = await crawl_site_for_email_visual(page, web)
-                    if email:
-                        newly_found_emails += 1
-                        print(f"SĐT: {phone:<17} | EMAIL: {email:28} | Web: {web[:22]}")
-                    else:
-                        print(f"SĐT: {phone:<17} | (Chưa có mail) | Web: {web[:22]}")
+
+                if email:
+                    newly_found_emails += 1
+                    print(f"SĐT: {phone:<17} | EMAIL: {email:28} | Web: {web[:22]}")
+                elif web:
+                    print(f"SĐT: {phone:<17} | (Chưa có mail) | Web: {web[:22]}")
                 else:
                     print(f"SĐT: {phone:<17} | (Không có web)")
 
