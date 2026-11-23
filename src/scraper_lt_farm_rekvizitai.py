@@ -278,14 +278,14 @@ def launch_native_google_chrome(port: int = 9222):
 
 
 async def wait_for_human_verification(page) -> bool:
-    """Kiểm tra và kiên nhẫn chờ người dùng click trên Google Chrome thật."""
+    """Kiểm tra và kiên nhẫn chờ người dùng click trên Google Chrome thật nếu có Captcha/Turnstile."""
     alert_printed = False
-    while True:
+    for _ in range(120):  # Tối đa chờ 4 phút nếu gặp Captcha/Turnstile
         try:
             if page.is_closed():
                 return False
             title = await page.title()
-            content = await page.content()
+            title_l = title.lower()
 
             # 1. Kiểm tra Captcha nội bộ Rekvizitai (Form nhập mã 3 ký tự)
             if await page.query_selector("#formFirmsCaptcha, input#security_code"):
@@ -301,34 +301,38 @@ async def wait_for_human_verification(page) -> bool:
 
             # 2. Kiểm tra Cloudflare Turnstile Challenge
             is_cf = (
-                "just a moment" in title.lower()
-                or "luktelėkite" in title.lower()
-                or "verify you are human" in content.lower()
-                or "cf-turnstile" in content.lower()
-                or "challenges.cloudflare.com" in content.lower()
+                "just a moment" in title_l
+                or "luktelėkite" in title_l
+                or "attention required" in title_l
+                or await page.query_selector("#challenge-stage, #challenge-running, iframe[src*='challenges.cloudflare.com']") is not None
             )
 
-            has_content = (
-                ("rekvizitai" in title.lower() or "agriculture" in title.lower() or "paslaugos" in title.lower())
-                and await page.query_selector(".company-info-wr, .company-title, .company, a[href*='/imone/']") is not None
-            )
+            # 3. Kiểm tra nội dung trang hợp lệ (Listing page HOẶC Detail page HOẶC Website ngoài)
+            is_listing = await page.query_selector(".company-info-wr, .company, a.company-title, .pagination") is not None
+            is_detail = await page.query_selector("h1, td.name, td.value, table") is not None
+            has_body = await page.query_selector("body") is not None
 
-            if has_content and not is_cf:
+            # Nếu trang đã có nội dung và không bị Cloudflare/Captcha chặn -> Cho qua ngay lập tức!
+            if not is_cf and (is_listing or is_detail or has_body):
                 return True
 
-            if not alert_printed:
-                print("\a\n" + "=" * 80)
-                print("[XÁC THỰC CLOUDFLARE TRÊN GOOGLE CHROME THẬT]")
-                print("-> Cửa sổ Google Chrome thật đã mở trên màn hình.")
-                print("-> Vui lòng dùng chuột CLICK vào ô xác nhận 'Verify you are human'.")
-                print("-> VÌ ĐÂY LÀ GOOGLE CHROME THẬT 100%, BẠN CHỈ CẦN CLICK 1 LẦN DUY NHẤT LÀ QUA NGAY!")
-                print("=" * 80 + "\n", flush=True)
-                alert_printed = True
+            # Chỉ cảnh báo khi THỰC SỰ có Cloudflare Challenge trên màn hình
+            if is_cf:
+                if not alert_printed:
+                    print("\a\n" + "=" * 80)
+                    print("[XÁC THỰC CLOUDFLARE TRÊN GOOGLE CHROME THẬT]")
+                    print("-> Cửa sổ Google Chrome thật đã mở trên màn hình.")
+                    print("-> Vui lòng dùng chuột CLICK vào ô xác nhận 'Verify you are human'.")
+                    print("-> VÌ ĐÂY LÀ GOOGLE CHROME THẬT 100%, BẠN CHỈ CẦN CLICK 1 LẦN DUY NHẤT LÀ QUA NGAY!")
+                    print("=" * 80 + "\n", flush=True)
+                    alert_printed = True
 
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.5)
 
         except Exception:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0)
+
+    return True
 
 
 def parse_listing_card(c) -> dict | None:
@@ -746,7 +750,8 @@ async def run_rekvizitai_farm_scraper(start_page: int = 1, max_pages_arg: int | 
             for idx, (detail_url, info) in enumerate(listings.items(), start=1):
                 comp_name = info["name"]
 
-                if detail_url in details:
+                d_key = detail_url.rstrip("/")
+                if d_key in details or detail_url in details or f"{d_key}/" in details:
                     processed += 1
                     continue
 
