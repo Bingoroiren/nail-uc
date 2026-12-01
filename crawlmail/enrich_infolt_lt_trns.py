@@ -341,15 +341,24 @@ def is_clean_business_website(url_str: str) -> bool:
     return bool(low and not any(bad in low for bad in SOCIAL_OR_DIRECTORY_DOMAINS))
 
 
-def is_cloudflare_html(html_text: str) -> bool:
+def is_cloudflare_html(html_text: str, title: str = "") -> bool:
+    """Detect active Cloudflare challenge page without false-positives on normal info.lt pages."""
+    t_low = (title or "").lower()
+    if any(k in t_low for k in ("just a moment", "luktelėkite", "attention required", "one more step", "checking your browser")):
+        return True
     if not html_text:
         return False
     low = html_text.lower()
+    # If real info.lt page elements already exist, it's NOT a Cloudflare gate
+    if any(marker in low for marker in ("pavadinimas_paprastas", "action=ieskoti", 'name="q"', "imones", "įmonės")):
+        if "<title>just a moment" not in low:
+            return False
     return (
-        "just a moment" in low
+        "<title>just a moment" in low
         or "verify you are human" in low
-        or "cf-turnstile" in low
-        or "challenge-platform" in low
+        or 'id="challenge-running"' in low
+        or 'id="challenge-stage"' in low
+        or 'id="challenge-form"' in low
     )
 
 
@@ -474,15 +483,36 @@ def ensure_chrome_connected_page(browser):
     return page, (page.url if page else "")
 
 
+async def is_page_cloudflare_gated(page) -> bool:
+    """Accurately check live Playwright page DOM & title for Cloudflare challenge."""
+    try:
+        title = (await page.title() or "").lower()
+        if any(k in title for k in ("just a moment", "luktelėkite", "attention required", "one more step", "checking your browser")):
+            return True
+        # Real info.lt search/catalog DOM means clearance succeeded
+        real_dom = await page.query_selector("input[name='q'], form[action*='ieskoti'], h2.pavadinimas_paprastas, .kont_tel, #ieskoti")
+        if real_dom is not None:
+            return False
+        cf_dom = await page.query_selector("#challenge-stage, #challenge-running, #challenge-form, iframe[src*='challenges.cloudflare.com']")
+        if cf_dom is not None:
+            return True
+        html = await page.content()
+        return is_cloudflare_html(html, title)
+    except Exception:
+        return True
+
+
 async def wait_cloudflare_clearance(page, url: str) -> bool:
     """Open URL visibly in Chrome, ring bell if Cloudflare Turnstile appears, wait until cleared."""
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        cur = (page.url or "").lower()
+        if "info.lt" not in cur or url != "https://www.info.lt/en":
+            await page.goto(url, wait_until="domcontentloaded", timeout=20000)
     except Exception:
         pass
     await asyncio.sleep(1.5)
-    html = await page.content()
-    if not is_cloudflare_html(html):
+
+    if not await is_page_cloudflare_gated(page):
         return True
 
     print("\a", flush=True)
@@ -492,15 +522,17 @@ async def wait_cloudflare_clearance(page, url: str) -> bool:
     print("-> Script se tu dong tiep tuc ngay sau khi vuot xong...", flush=True)
     print("=" * 75 + "\n", flush=True)
 
-    for _ in range(120):
-        await asyncio.sleep(2.0)
-        try:
-            html = await page.content()
-            if not is_cloudflare_html(html) and len(html) > 1500:
-                print("[+] Da vuot Cloudflare thanh cong! Tiep tuc lam giau...", flush=True)
-                return True
-        except Exception:
-            pass
+    for i in range(120):
+        await asyncio.sleep(1.5)
+        if not await is_page_cloudflare_gated(page):
+            print("[+] Da vuot Cloudflare thanh cong! Tiep tuc lam giau...", flush=True)
+            return True
+        if i > 0 and i % 10 == 0:
+            try:
+                t = await page.title()
+                print(f"    [...] Van dang cho xac thuc tren Chrome (Tab: {page.url} | Title: {t})", flush=True)
+            except Exception:
+                pass
     return False
 
 
@@ -528,10 +560,9 @@ async def fetch_html_in_chrome(page, url: str) -> tuple[str, bool]:
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=15000)
         await asyncio.sleep(0.4)
-        html = await page.content()
-        if is_cloudflare_html(html):
+        if await is_page_cloudflare_gated(page):
             return "", True
-        return html, False
+        return await page.content(), False
     except Exception:
         return "", False
 
@@ -642,7 +673,7 @@ async def search_and_enrich_cdp(page, comp_code: str, comp_name: str) -> dict | 
     best_email = select_best_email(found_emails, found_website)
 
     if not best_email and found_website:
-        best_email = crawl_website_for_email(found_website)
+        best_email = await asyncio.to_thread(crawl_website_for_email, found_website)
 
     return {
         "checked": True,
@@ -946,12 +977,22 @@ async def run_enrichment_async(
                 chrome_exe,
                 f"--remote-debugging-port={cdp_port}",
                 f"--user-data-dir={USER_DATA_DIR}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--start-maximized",
                 "https://www.info.lt/en",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        await asyncio.sleep(3.5)
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            s_chk = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s_chk.settimeout(0.5)
+            ok = s_chk.connect_ex(("127.0.0.1", cdp_port)) == 0
+            s_chk.close()
+            if ok:
+                break
 
     async with async_playwright() as p:
         try:
