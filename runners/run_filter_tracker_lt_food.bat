@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
-title Filter Mail Tracker and Bounce - LT Food CleanData
+title Filter Mail Tracker - LT Food GMAP 2COL
 
 echo ========================================================
-echo   FILTER MAIL TRACKER AND BOUNCE - LT FOOD CLEANDATA
-echo   Target: (xong 10_18) LT_FOOD_WEBS - CleanData.csv
+echo   FILTER MAIL TRACKER - LT FOOD GMAP 2COL
+echo   Target: LT_FOOD_GMAP_2COL.csv
 echo   Tracker: Mail Tracker - mail.csv
-echo   Output: Cleaned CleanData + Audit Log
+echo   Output: Synchronized 2COL and ONLY_EMAILS_READY
 echo ========================================================
 echo.
 
@@ -24,4 +24,5 @@ echo Starting Filter and Deduplication...
 echo.
 echo Process completed!
 pause
+
 
