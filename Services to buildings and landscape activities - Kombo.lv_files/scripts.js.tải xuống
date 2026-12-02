@@ -1,0 +1,686 @@
+$(document).ready(
+    function() {
+
+        $(document).ajaxError(function(event, jqXHR) {
+            if (!jqXHR || jqXHR.status !== 401 || !jqXHR.responseJSON || !jqXHR.responseJSON.redirect_url) {
+                return;
+            }
+
+            window.location.href = jqXHR.responseJSON.redirect_url;
+        });
+
+        clickPrintButton();
+
+        openPrintDialogue();
+
+        commercialPledgeModal();
+
+        commercialPledgesToggle();
+
+        initializeShowAll();
+
+        $(document).on('click', '.cat-field-pagination a', function(event){
+            event.preventDefault();
+            let url = $(this).attr('href');
+            let field = $(this).parents('.cat-field-pagination').data('field');
+
+            $.ajax({
+                url: url,
+                type: "GET",
+                headers: {
+                    'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+                },
+                data: {
+                    field: field
+                },
+                success: function (data) {
+                    showAllAjaxSuccess(data, field, null);
+                }
+            });
+
+        });
+
+        activateTooltips();
+
+        $('.toggle-section:not(:first)').next('div').hide(0);
+
+        $(document).on('click', '.toggle-section', function(event){
+            event.preventDefault();
+
+            $(this).next().slideToggle(100);
+
+            $(this).toggleClass('show');
+            $(this).attr('aria-expanded', $(this).hasClass('show') ? 'true' : 'false');
+            if ($(this).hasClass('show')) {
+                this.dispatchEvent(new CustomEvent('company-section-opened', {bubbles: true}));
+            }
+        });
+
+        activateSubscriptionPopover();
+
+        function alignSideBanner() {
+            const sideBanner = $('#imgDiv').first();
+            const sideBannerAnchor = $('[data-side-banner-anchor]').first();
+
+            if (sideBanner.length && sideBannerAnchor.length) {
+                const layoutTop = sideBanner.closest('.side-banner-layout').offset().top;
+                sideBanner.css('margin-top', Math.max(24, sideBannerAnchor.offset().top - layoutTop) + 'px');
+            } else if (sideBanner.length && $('main > h1:first').length) {
+                const headingHeight = $('main > h1:first').first().height();
+                if (headingHeight > 24) {
+                    sideBanner.css('margin-top', (56 + headingHeight - 24) + 'px');
+                }
+            }
+        }
+
+        alignSideBanner();
+        $(window).on('load resize', alignSideBanner);
+
+    }
+);
+
+function submitSearch(e) {
+    if (e.keyCode == 13) {
+        e.preventDefault();
+        const normalizedSearch = normalizeSearchInputValue($('#search').val());
+        $('#search').val(normalizedSearch);
+
+        if (normalizedSearch.length > 0) {
+            const loader = document.getElementById('loaderBackdrop');
+            if (loader) {
+                loader.style.display = 'flex';
+            }
+            document.getElementById("search_mini_form").submit();
+        }
+    }
+}
+function checkAndSubmitSearch(e) {
+    e.preventDefault();
+    const normalizedSearch = normalizeSearchInputValue($('#search').val());
+    $('#search').val(normalizedSearch);
+
+    if (normalizedSearch.length > 0) {
+        const loader = document.getElementById('loaderBackdrop');
+        if (loader) {
+            loader.style.display = 'flex';
+        }
+        document.getElementById("search_mini_form").submit();
+    }
+}
+
+function normalizeSearchInputValue(value) {
+    return String(value || '')
+        .replace(/[\u200B\u200C\u200D\u2060\uFEFF\u00AD]/g, '')
+        .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function commercialPledgeModal() {
+    $('.cat-cp-open-modal').off('click').click(function() {
+
+        let pledgeUrl = $(this).data('cp-url');
+        let pdfUrl = $(this).data('cp-pdf-url');
+
+        // send ajax request
+        $.ajax({
+            url: pledgeUrl,
+            type: "GET",
+            headers: {
+                'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+            },
+            data: {
+                field: "commercial-pledges-modal",
+            },
+            success: function (data) {
+                $('#commercialPledgesModal .cat-modal-body').html(data);
+                $('#commercialPledgesModal').modal('toggle');
+                $('#commercialPledgesModal .cat-print').data('print-url', pledgeUrl)
+                $('#commercialPledgesModal .cat-pdf').attr('href', pdfUrl)
+            }
+        });
+    });
+}
+
+function clickPrintButton() {
+    $('button.cat-print').click(function() {
+        let url = $(this).data('print-url') ;
+        if ( url ) {
+            url = new URL( url );
+            url.searchParams.append('print', 'true');
+            window.open( url.href );
+        }
+    });
+}
+
+function openPrintDialogue() {
+    let searchParams = new URLSearchParams(window.location.search)
+
+    if ( searchParams.has('print') ) {
+        $(document).ready(function () {
+            window.onafterprint = (event) => {
+                setTimeout(() => {
+                    window.close();
+                }, 500);
+            };
+            window.print();
+        });
+    }
+}
+
+function initializeMap(map) {
+
+    var height = window.innerHeight;
+
+    $('#mapModal .modal-body').css('height', (height * 0.75) + 'px');
+
+    // add the OpenStreetMap tiles
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+    }).addTo(map);
+
+    // show the scale bar on the lower left corner
+    L.control.scale({imperial: false, metric: true}).addTo(map);
+
+    bindMapTriggers();
+
+    $('#mapModal').on('show.bs.modal', function(){
+        setTimeout(function() {
+            map.invalidateSize();
+        }, 10);
+    });
+
+    $('#mapModal').modal('handleUpdate');
+}
+
+function bindMapTriggers() {
+    $('.js-show-map').off('click', updateMap).on('click', updateMap);
+    $('.js-show-map-mobile')
+        .off('keydown', updateMapFromKeyboard)
+        .on('keydown', updateMapFromKeyboard);
+}
+
+function updateMapFromKeyboard(event) {
+    if (event.key !== 'Enter' && event.key !== ' ') {
+        return;
+    }
+
+    updateMap.call(this, event);
+}
+
+function updateMap(event) {
+
+    if ($(this).hasClass('js-show-map-mobile') && !window.matchMedia('(max-width: 575.98px)').matches) {
+        return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    var lat = $(this).data('map-lat');
+    var lon = $(this).data('map-lon');
+
+    // initialize Leaflet
+    map.setView({lon:lon , lat: lat}, 13);
+
+    if ( mapMarker ) map.removeLayer(mapMarker);
+
+    // show a marker on the map
+    mapMarker = L.marker({lon:lon , lat: lat});
+    mapMarker.bindPopup($(this).data('map-address')).addTo(map);
+
+    $('#mapModal .modal-title').html($(this).data('map-address'));
+    $('#mapModal').modal('show');
+}
+
+function initializeShowAll(sectionId = '') {
+    let elements;
+    if( sectionId ) {
+        elements = $(sectionId + ' .cat-show-all');
+    } else {
+        elements = $('.cat-show-all');
+    }
+
+    elements.click(function() {
+        let btn = $(this);
+        let field = $(this).data('field');
+
+        if ( ! btn.hasClass('cat-collapse') ) {
+
+            btn.addClass('cat-collapse');
+            // show only first 3
+
+            // $('#cat-show-all-' + field + ' table tr').slice(4).remove();
+            $('tbody#cat-show-all-' + field +' > tr').slice(3).remove();
+
+            // remove pagination links
+            $('#cat-pagination-' + field).parent('tr').remove();
+
+        } else {
+
+            $.ajax({
+                url: window.location.href,
+                type: "GET",
+                headers: {
+                    'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+                },
+                data: {
+                    field: field
+                },
+                success: function (data) {
+                    showAllAjaxSuccess(data, field, btn);
+
+                }
+            });
+
+        }
+    });
+}
+
+function showAllAjaxSuccess(data, field, btn) {
+    $('#cat-show-all-' + field).html(data);
+
+    if ( field === 'commercial-pledges') {
+        commercialPledgesToggle();
+        commercialPledgeModal();
+    }
+
+    if ( btn != null ) btn.removeClass('cat-collapse');
+
+    activateTooltips();
+    activateSubscriptionPopover();
+}
+
+function commercialPledgesToggle() {
+
+    $("[data-pledge-number]").hide(0);
+
+    $( "[data-toggle-pledge]").click(function() {
+
+        var pledgeNumber = $(this).data('toggle-pledge');
+
+        $("[data-pledge-number='"+ pledgeNumber + "']").toggle();
+    });
+
+}
+
+function activateTooltips() {
+    $(function () {
+        $('[data-toggle="tooltip"]').tooltip();
+    });
+}
+
+function activateSubscriptionPopover(sectionId = '') {
+
+    let elements;
+
+    if ( sectionId ) {
+        elements = $(sectionId).find("[data-toggle=popover]");
+    } else {
+        elements = $("[data-toggle=popover]");
+    }
+
+    elements.popover({
+        html : true,
+        content: function() {
+            var content = $(this).attr("data-popover-content");
+            return $(content).children(".popover-body").html();
+        },
+        title: function() {
+            var title = $(this).attr("data-popover-content");
+            return $(title).children(".popover-heading").html();
+        }
+    }).on('inserted.bs.popover', function() {
+        $('.popover .cat-close-popover').click(function(e) {
+            e.stopPropagation();
+            e.preventDefault()
+
+            $('.cat-history-popover, .cat-filter-popover, .cat-popover-reg').each(function() {
+                $(this).popover('hide');
+            });
+        });
+    }).on('shown.bs.popover', function () {
+        $('.cat-history-popover, .cat-popover-reg').not(this).popover('hide');
+    });
+}
+
+// function initializeNaceSearch(route) {
+//     $("#searchNace").keyup(function(e){
+//
+//         if(e.which === 13){ // enter key
+//
+//             //Disable textbox to prevent multiple submit
+//             $(this).attr("disabled", "disabled");
+//             $("#suggesstionBox").hide();
+//
+//             let naceSearch = $("#searchNace").val();
+//
+//             $.ajax({
+//                 url: route,
+//                 type: "GET",
+//                 data: {
+//                     naceSearch: naceSearch,
+//                 },
+//                 headers: {
+//                     'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+//                 },
+//                 success: function(data) {
+//
+//                     $('#naceSelectContainer').hide();
+//                     $('#btnOpenNaceCat').show();
+//                     $('#naceLVL34Container').empty();
+//
+//                     $('#foundNace').html(data);
+//
+//                     naceCheckboxAutoChange();
+//                 }
+//             });
+//
+//             //Enable the textbox again if needed.
+//             $(this).removeAttr("disabled");
+//         } else {
+//
+//             let search = $(this).val();
+//
+//             $.ajax({
+//                 type: "GET",
+//                 url: route,
+//                 data: {
+//                     naceAutocomplete: search,
+//                 },
+//                 success: function (data) {
+//                     $("#suggesstionBox").html(data);
+//                     $("#suggesstionBox").show();
+//
+//                     $("#suggesstionBox li").click(selectNACE);
+//                 }
+//             });
+//         }
+//
+//     });
+// }
+
+function delay(callback, ms) {
+    var timer = 0;
+    return function() {
+        var context = this, args = arguments;
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+            callback.apply(context, args);
+        }, ms || 0);
+    };
+}
+
+function initializeNaceSearch(route) {
+
+    $('#searchNace').keyup(delay(function (e) {
+        let naceSearch = $("#searchNace").val();
+
+        $.ajax({
+            url: route,
+            type: "GET",
+            data: {
+                naceSearch: naceSearch,
+            },
+            headers: {
+                'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+            },
+            success: function(data) {
+
+                $('#naceSelectContainer').hide();
+                $('#btnOpenNaceCat').show();
+                $('#naceLVL34Container').empty();
+
+                $('#foundNace').html(data);
+
+                naceCheckboxAutoChange();
+            }
+        });
+    }, 500));
+
+    // $("#searchNace").keyup(function(e){
+
+        // if(e.which === 13){ // enter key
+
+            // //Disable textbox to prevent multiple submit
+            // $(this).attr("disabled", "disabled");
+            // $("#suggesstionBox").hide();
+            //
+            // let naceSearch = $("#searchNace").val();
+            //
+            // $.ajax({
+            //     url: route,
+            //     type: "GET",
+            //     data: {
+            //         naceSearch: naceSearch,
+            //     },
+            //     headers: {
+            //         'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+            //     },
+            //     success: function(data) {
+            //
+            //         $('#naceSelectContainer').hide();
+            //         $('#btnOpenNaceCat').show();
+            //         $('#naceLVL34Container').empty();
+            //
+            //         $('#foundNace').html(data);
+            //
+            //         naceCheckboxAutoChange();
+            //     }
+            // });
+            //
+            // //Enable the textbox again if needed.
+            // $(this).removeAttr("disabled");
+        // } else {
+        //
+        //     let search = $(this).val();
+        //
+        //     $.ajax({
+        //         type: "GET",
+        //         url: route,
+        //         data: {
+        //             naceAutocomplete: search,
+        //         },
+        //         success: function (data) {
+        //             $("#suggesstionBox").html(data);
+        //             $("#suggesstionBox").show();
+        //
+        //             $("#suggesstionBox li").click(selectNACE);
+        //         }
+        //     });
+        // }
+
+    // });
+}
+
+function naceCheckboxAutoChange()
+{
+    $('.cat-cb-parent input[name="nace3[]"]').each(function (index, object) {
+    // $('#naceLVL4 .cat-cb-parent input').each(function (index, object) {
+        $(object).change(function ()
+        {
+            if ($(this).closest('li').hasClass('cat-cb-parent')) {
+                let children = $(this).closest('li').nextUntil('.cat-cb-parent').find('input');
+
+                if ( $(this).prop("checked") ) {
+                    $(children).prop("checked", true);
+                } else {
+                    $(children).prop("checked", false);
+                }
+            }
+        });
+    });
+}
+
+function selectNACE() {
+    $("#searchNace").val( $(this).html() );
+    $("#suggesstionBox").hide();
+    $("#searchNace").focus();
+}
+
+function insertParam(key, value) {
+    key = encodeURIComponent(key);
+    value = encodeURIComponent(value);
+
+    // kvp looks like ['key1=value1', 'key2=value2', ...]
+    var kvp = document.location.search.substr(1).split('&');
+    let i=0;
+
+    for(; i<kvp.length; i++){
+        if (kvp[i].startsWith(key + '=')) {
+            let pair = kvp[i].split('=');
+            pair[1] = value;
+            kvp[i] = pair.join('=');
+            break;
+        }
+    }
+
+    if(i >= kvp.length){
+        kvp[kvp.length] = [key,value].join('=');
+    }
+
+    // can return this or...
+    let params = kvp.join('&');
+
+    params = '?' + params;
+
+    let positionParameters = location.pathname.indexOf('?');
+    let url = location.pathname.substring(positionParameters, location.pathname.length);
+    let newURL = url + params;
+
+    history.pushState({}, '', newURL);
+}
+
+function setUpLocationFilter(callAjax = true) {
+    let brackets = '';
+    if( !callAjax ) {
+        brackets = '[]';
+    }
+
+    $("#checkAllLocations").click(function() {
+        if(this.checked) {
+            $('#cat-filter-location input:not(".plusminus"):checkbox').prop( "checked", true );
+        } else{
+            $('#cat-filter-location input:not(".plusminus"):checkbox').prop( "checked", false );
+        }
+    });
+
+    $('input.plusminus').change(function() {
+        if(this.checked) {
+            $(this).parents('li').children('ul').show(0);
+        } else {
+            $(this).parents('li').children('ul').hide(0);
+        }
+    });
+
+    $('input[name="county'+brackets+'"]').each(setupCountyCheckboxes)
+
+    $('#cat-filter-location input:not(".plusminus"):checkbox').change(function() {
+
+        var names = ['city'+brackets, 'p'+brackets, 'county'+brackets];
+
+        let url = new URL(location.href)
+
+        if ( $(this).attr('id') === 'checkAllLocations' ) {
+            names.forEach(function(element) {
+                url.searchParams.delete(element)
+            });
+            if( ! this.checked) {
+                return;
+            }
+        } else {
+
+            const name = $(this).attr('name')
+
+            let valuesArray = [];
+            let newParams = null;
+
+            if (name === ('county'+brackets)) {
+                if (this.checked) {
+                    $(this).parents('li').find('ul input:checkbox').prop('checked', true)
+                } else {
+                    $(this).parents('li').find('ul input:checkbox').prop('checked', false)
+                }
+            }
+
+            if (name === 'p'+brackets || name === 'city'+brackets) {
+
+                let countyCheckbox = $('#check_county_' + $(this).data('county'));
+
+                setupCountyCheckboxes(0, countyCheckbox)
+
+            }
+
+            names.forEach(function (name) {
+                valuesArray = [];
+                newParams = null;
+                $("#cat-filter-location input[name='" + name + "']:checkbox:checked").each(function () {
+
+                    if (name === 'p'+brackets || name === 'city'+brackets) {
+                        let county = $(this).data('county')
+
+                        if ($('#check_county_' + county).prop('checked')) {
+                            return;
+                        }
+                    }
+
+                    const val = $(this).val();
+                    valuesArray.push(val)
+                })
+
+                url.searchParams.delete(name)
+                if (valuesArray.length) {
+                    newParams = valuesArray.join('_')
+                    url.searchParams.append(name, newParams)
+                }
+            });
+        }
+
+        if( callAjax ) {
+            $.ajax({
+                url: url.toString(),
+                type: "GET",
+                headers: {
+                    'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+                },
+                success: function(data) {
+
+                    history.pushState({}, '', url.toString());
+
+                    setUpAfterAjax(data);
+                }
+            });
+        }
+    });
+
+    $('#cat-location .nav a').click(function( event ) {
+        event.preventDefault()
+        $('#cat-location .nav a').removeClass('disabled')
+        $(this).addClass('disabled')
+    })
+
+}
+
+function setupCountyCheckboxes(index, element) {
+    let countyCheckbox = $(element)
+
+    let all = true;
+    let none = true;
+    countyCheckbox.parents('li').find('ul input:checkbox').each( function() {
+        all = all & ($(this).prop('checked'));
+        none = none & (!$(this).prop('checked'));
+    });
+
+    if ( all ) {
+        countyCheckbox.prop('checked', true)
+        countyCheckbox.prop('indeterminate', false)
+    } else if ( none )  {
+        countyCheckbox.prop('checked', false)
+        countyCheckbox.prop('indeterminate', false)
+    }
+    else {
+        countyCheckbox.prop('checked', false)
+        countyCheckbox.prop('indeterminate', true)
+    }
+}
