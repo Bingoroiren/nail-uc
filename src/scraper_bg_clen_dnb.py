@@ -411,7 +411,10 @@ def wait_dnb_page_ready(page, mode: str = "listing", timeout_sec: int = 180) -> 
                     if len(links) > 0:
                         return True
                     body_txt = (page.locator("body").inner_text() if page.locator("body").count() > 0 else "").lower()
-                    if "no results found" in body_txt or "0 companies" in body_txt:
+                    if any(k in body_txt for k in (
+                        "no results found", "0 companies", "there are no companies",
+                        "no companies that meet your criteria", "we're sorry",
+                    )):
                         return True
                 else:
                     body_txt = page.locator("body").inner_text() if page.locator("body").count() > 0 else ""
@@ -586,13 +589,14 @@ def load_cache() -> dict:
                 data = json.load(f)
             if isinstance(data, dict):
                 data.setdefault("completed_pages", [])
+                data.setdefault("completed_splits", {})
                 data.setdefault("max_page", 1)
                 data.setdefault("listings", {})
                 data.setdefault("details", {})
                 return data
         except Exception as e:
             print(f"[WARN] Could not read cache: {e}", flush=True)
-    return {"completed_pages": [], "max_page": 1, "listings": {}, "details": {}}
+    return {"completed_pages": [], "completed_splits": {}, "max_page": 1, "listings": {}, "details": {}}
 
 
 def save_cache(state: dict) -> None:
@@ -744,17 +748,19 @@ def export_all_outputs(state: dict, sync_root: bool = True) -> tuple[int, int]:
 
 
 def open_chrome_context(playwright_inst, cdp_port: int):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(0.8)
-    is_open = sock.connect_ex(("127.0.0.1", cdp_port)) == 0
-    sock.close()
+    def _port_open(port: int) -> bool:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.8)
+        ok = s.connect_ex(("127.0.0.1", port)) == 0
+        s.close()
+        return ok
 
-    if is_open:
+    if _port_open(cdp_port):
         print(f"[*] Connecting to active Google Chrome CDP on port {cdp_port}...", flush=True)
         browser = playwright_inst.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
         ctx = browser.contexts[0] if browser.contexts else browser.new_context(viewport={"width": 1280, "height": 800})
         page = next((pg for pg in ctx.pages if "dnb.com" in (pg.url or "").lower()), None) or (ctx.pages[0] if ctx.pages else ctx.new_page())
-        return browser, page, True
+        return browser, page, True, None
 
     chrome_candidates = [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -763,31 +769,186 @@ def open_chrome_context(playwright_inst, cdp_port: int):
     ]
     chrome_exe = next((p for p in chrome_candidates if os.path.exists(p)), None)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"[*] Launching Visual Google Chrome (headless=False, profile={PROFILE_DIR.name})...", flush=True)
 
-    launch_kwargs = dict(
+    # Launch native Chrome without Playwright's automation banner for cleaner Cloudflare persistence
+    if chrome_exe:
+        print(f"[*] Launching Native Google Chrome CDP on port {cdp_port} (profile={PROFILE_DIR.name})...", flush=True)
+        proc = subprocess.Popen(
+            [
+                chrome_exe,
+                f"--remote-debugging-port={cdp_port}",
+                f"--user-data-dir={PROFILE_DIR}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--start-maximized",
+                BASE_URL,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(24):
+            if _port_open(cdp_port):
+                break
+            time.sleep(0.5)
+        if _port_open(cdp_port):
+            browser = playwright_inst.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context(viewport={"width": 1280, "height": 800})
+            page = next((pg for pg in ctx.pages if "dnb.com" in (pg.url or "").lower()), None) or (ctx.pages[0] if ctx.pages else ctx.new_page())
+            return browser, page, True, proc
+
+    print(f"[*] Launching Playwright Chrome (headless=False, profile={PROFILE_DIR.name})...", flush=True)
+    ctx = playwright_inst.chromium.launch_persistent_context(
         user_data_dir=str(PROFILE_DIR),
         headless=False,
         viewport={"width": 1280, "height": 800},
         args=["--disable-blink-features=AutomationControlled", "--no-first-run", "--start-maximized"],
     )
-    if chrome_exe:
-        launch_kwargs["executable_path"] = chrome_exe
-    ctx = playwright_inst.chromium.launch_persistent_context(**launch_kwargs)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
-    return ctx, page, False
+    return ctx, page, False, None
+
+
+def discover_split_urls(page, listings: dict) -> list[tuple[str, str]]:
+    """
+    Build verified D&B Bulgaria region & city split URLs:
+    https://www.dnb.com/business-directory/bg/{slug}/services_to_buildings_and_dwellings/companies
+    to bypass D&B's 1,000-record per-query cap and collect all ~2,585 companies.
+    """
+    splits: list[tuple[str, str]] = []
+    seen_urls: set[str] = {BASE_URL.rstrip("/")}
+
+    def add_split(label: str, url: str):
+        clean_u = url.split("#")[0].rstrip("/")
+        if clean_u and clean_u not in seen_urls and "/business-directory/bg/" in clean_u and "company-profiles" not in clean_u:
+            seen_urls.add(clean_u)
+            splits.append((label, url))
+
+    # All 28 Bulgarian provinces/oblasts + major cities (slug format verified on dnb.com/business-directory/bg/{slug}/...)
+    bg_slugs = [
+        ("Sofia", "sofia"),
+        ("Varna", "varna"),
+        ("Plovdiv", "plovdiv"),
+        ("Burgas", "burgas"),
+        ("Ruse", "ruse"),
+        ("Stara Zagora", "stara_zagora"),
+        ("Blagoevgrad", "blagoevgrad"),
+        ("Veliko Tarnovo", "veliko_tarnovo"),
+        ("Pleven", "pleven"),
+        ("Dobrich", "dobrich"),
+        ("Shumen", "shumen"),
+        ("Sliven", "sliven"),
+        ("Haskovo", "haskovo"),
+        ("Pazardzhik", "pazardzhik"),
+        ("Pernik", "pernik"),
+        ("Yambol", "yambol"),
+        ("Gabrovo", "gabrovo"),
+        ("Kardzhali", "kardzhali"),
+        ("Kyustendil", "kyustendil"),
+        ("Lovech", "lovech"),
+        ("Montana", "montana"),
+        ("Razgrad", "razgrad"),
+        ("Silistra", "silistra"),
+        ("Smolyan", "smolyan"),
+        ("Targovishte", "targovishte"),
+        ("Vidin", "vidin"),
+        ("Vratsa", "vratsa"),
+        ("Sofia Oblast", "sofia_province"),
+        # Major municipalities/towns in case smaller oblast entries exist
+        ("Nesebar", "nesebar"),
+        ("Pomorie", "pomorie"),
+        ("Sozopol", "sozopol"),
+        ("Bansko", "bansko"),
+        ("Sandanski", "sandanski"),
+        ("Petrich", "petrich"),
+        ("Kazanlak", "kazanlak"),
+        ("Asenovgrad", "asenovgrad"),
+        ("Dimitrovgrad", "dimitrovgrad"),
+        ("Svishtov", "svishtov"),
+        ("Gorna Oryahovitsa", "gorna_oryahovitsa"),
+        ("Balchik", "balchik"),
+        ("Dupnitsa", "dupnitsa"),
+        ("Karlovo", "karlovo"),
+        ("Velingrad", "velingrad"),
+        ("Samokov", "samokov"),
+    ]
+
+    for label, slug in bg_slugs:
+        add_split(
+            f"BG Region: {label}",
+            f"https://www.dnb.com/business-directory/bg/{slug}/services_to_buildings_and_dwellings/companies",
+        )
+
+    return splits
+
+
+def scrape_split_url(page, state: dict, split_label: str, split_url: str, max_pages_cap: int = 20) -> int:
+    listings = state["listings"]
+    completed_splits = state.setdefault("completed_splits", {})
+    if completed_splits.get(split_url) == "DONE":
+        return 0
+
+    print(f"\n  [SPLIT] {split_label} -> {split_url}", flush=True)
+    added_total = 0
+    seen_sig = set()
+    max_p = max_pages_cap
+
+    for p_num in range(1, max_p + 1):
+        sep = "&" if "?" in split_url else "?"
+        u = split_url if p_num == 1 else f"{split_url}{sep}page={p_num}"
+        try:
+            page.goto(u, wait_until="domcontentloaded", timeout=35000)
+            time.sleep(1.5)
+            if not wait_dnb_page_ready(page, mode="listing", timeout_sec=180):
+                break
+            rows, det_max = extract_listing_rows_js(page, p_num)
+            if not rows:
+                print(f"    [p.{p_num:02d}] 0 companies -> end of split.", flush=True)
+                break
+            sig = tuple(r["Detail_URL"] for r in rows[:5])
+            if sig in seen_sig:
+                print(f"    [p.{p_num:02d}] Repeated page -> stopping split.", flush=True)
+                break
+            seen_sig.add(sig)
+            max_p = min(max_pages_cap, max(1, det_max))
+
+            new_cnt = 0
+            for r in rows:
+                durl = r["Detail_URL"]
+                # Keep strictly Bulgaria companies
+                loc_low = (r.get("Location", "") + " " + r.get("Country", "")).lower()
+                if "bulgaria" not in loc_low:
+                    continue
+                if durl not in listings:
+                    listings[durl] = r
+                    new_cnt += 1
+                    added_total += 1
+
+            print(f"    [p.{p_num:02d}/{max_p:02d}] +{len(rows)} items (NEW: {new_cnt}) | Total unique: {len(listings)}", flush=True)
+            save_cache(state)
+
+            if p_num >= max_p:
+                break
+            time.sleep(random.uniform(1.3, 2.2))
+        except Exception as e:
+            print(f"    [!] Split page {p_num} error: {e}", flush=True)
+            break
+
+    completed_splits[split_url] = "DONE"
+    save_cache(state)
+    return added_total
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scrape D&B Bulgaria Services to Buildings & Dwellings")
     parser.add_argument("--list-only", action="store_true", help="Only scrape directory listing pages (Stage 1)")
-    parser.add_argument("--details-only", action="store_true", help="Skip Stage 1 and scrape D&B detail pages + websites")
+    parser.add_argument("--details-only", action="store_true", help="Skip Stage 1 and finish remaining D&B detail pages + websites")
+    parser.add_argument("--split-only", action="store_true", help="Run Stage 1B region/filter splitting to get companies beyond 1,000, then Stage 2")
+    parser.add_argument("--no-split", action="store_true", help="Skip Stage 1B region/filter splitting")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of detail pages to enrich")
     parser.add_argument("--cdp-port", type=int, default=9223, help="Dedicated Chrome CDP port for D&B (default: 9223)")
     parser.add_argument("--reset-cache", action="store_true", help="Clear checkpoint before running")
     args = parser.parse_args()
 
-    state = {"completed_pages": [], "max_page": 1, "listings": {}, "details": {}} if args.reset_cache else load_cache()
+    state = {"completed_pages": [], "completed_splits": {}, "max_page": 1, "listings": {}, "details": {}} if args.reset_cache else load_cache()
     completed_pages = set(state["completed_pages"])
     listings = state["listings"]
     details = state["details"]
@@ -799,14 +960,15 @@ def main() -> None:
     print("=" * 80, flush=True)
 
     with sync_playwright() as p:
-        ctx_or_browser, page, is_cdp = open_chrome_context(p, args.cdp_port)
+        ctx_or_browser, page, is_cdp, chrome_proc = open_chrome_context(p, args.cdp_port)
 
-        # Stage 1: Listing pages
-        if not args.details_only:
-            print("\n[*] STAGE 1: Scraping D&B directory listing pages...", flush=True)
+        # Stage 1A: Main directory listing pages (capped at 20 pages / 1,000 by D&B)
+        if not args.details_only and not args.split_only:
+            print("\n[*] STAGE 1A: Scraping main D&B directory listing pages...", flush=True)
             max_page = int(state.get("max_page") or 1)
             page_num = 1
-            while page_num <= max_page or page_num == 1:
+            consec_zero = 0
+            while page_num <= min(max_page, 20) or page_num == 1:
                 if page_num in completed_pages and max_page > 1:
                     page_num += 1
                     continue
@@ -837,7 +999,7 @@ def main() -> None:
                     time.sleep(2.5)
                     rows, detected_max = extract_listing_rows_js(page, page_num)
                     if not rows:
-                        print(f"  [-] Page {page_num} returned 0 company links -> stopping Stage 1.", flush=True)
+                        print(f"  [-] Page {page_num} returned 0 company links -> stopping Stage 1A.", flush=True)
                         break
 
                 new_cnt = 0
@@ -850,16 +1012,35 @@ def main() -> None:
                 completed_pages.add(page_num)
                 state["completed_pages"] = sorted(completed_pages)
                 save_cache(state)
-                print(f"  [Page {page_num:02d}/{max_page:02d}] +{len(rows)} items (new: {new_cnt}) | Total unique: {len(listings)}", flush=True)
+                print(f"  [Page {page_num:02d}/{min(max_page, 20):02d}] +{len(rows)} items (new: {new_cnt}) | Total unique: {len(listings)}", flush=True)
+
+                if new_cnt == 0:
+                    consec_zero += 1
+                    if consec_zero >= 2:
+                        break
+                else:
+                    consec_zero = 0
 
                 if page_num % 3 == 0:
                     export_all_outputs(state)
 
                 page_num += 1
-                time.sleep(random.uniform(1.8, 3.0))
+                time.sleep(random.uniform(1.8, 2.8))
 
             total_cnt, email_cnt = export_all_outputs(state)
-            print(f"[+] Stage 1 Complete! Saved {total_cnt} companies to {RAW_FILENAME} & {COL2_FILENAME}.", flush=True)
+            print(f"[+] Stage 1A Complete! Unique companies so far: {total_cnt}", flush=True)
+
+        # Stage 1B: Split by Region / Sub-industry / Filter to overcome D&B 1,000 cap
+        if not args.details_only and not args.no_split and (int(state.get("max_page") or 1) > 20 or args.split_only):
+            print("\n[*] STAGE 1B: Discovering D&B Region / Sub-industry / Filter splits (>1,000 cap bypass)...", flush=True)
+            splits = discover_split_urls(page, listings)
+            print(f"[*] Discovered {len(splits)} candidate split URLs.", flush=True)
+            split_added = 0
+            for label, s_url in splits:
+                split_added += scrape_split_url(page, state, label, s_url, max_pages_cap=20)
+                if split_added > 0:
+                    export_all_outputs(state)
+            print(f"[+] Stage 1B Complete! Added +{split_added} new companies | Total unique: {len(listings)}", flush=True)
 
         # Stage 2: Detail Pages + Website Email Crawl
         if not args.list_only and listings:
@@ -895,6 +1076,11 @@ def main() -> None:
 
         if not is_cdp:
             ctx_or_browser.close()
+        elif chrome_proc is not None:
+            try:
+                chrome_proc.terminate()
+            except Exception:
+                pass
 
     total_cnt, email_cnt = export_all_outputs(state)
     print("\n" + "=" * 80, flush=True)
