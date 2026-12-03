@@ -257,5 +257,16 @@ def is_blacklisted_company(name):
 - **Khi làm giàu Google Maps / Web**: Bỏ qua ngay lập tức, không gửi request tìm kiếm.
 - **Khi xuất file `_0RAW.csv`, `_1ENR.csv`, `_2COL.csv`**: Lọc sạch trước khi lưu.
 
+---
+
+## 11. Lọc Trùng Trên File Chính (`2COL`) & Không Tự Ý Sinh File Phụ (`READY` / `SEND`)
+
+1. **File `[CC]_[IND4]_[SRC4]_2COL.csv` là bản chính duy nhất ở thư mục gốc**:
+   - **BẮT BUỘC** khử trùng lặp triệt để ngay bên trong file `2COL`: trùng `Công ty + Địa chỉ`, trùng `Email` (giữ 1 dòng đầy đủ nhất cho mỗi email), trùng `Công ty + SĐT`; đồng thời dọn sạch ký tự icon/xuống dòng lạ (`\ue0c8`, `\n`) trong `Địa chỉ`.
+2. **TUYỆT ĐỐI KHÔNG tự ý sinh thêm file phụ (`_ONLY_EMAILS_READY.csv`, `_READY*.csv`, `_GUESSED_ONLY.csv`, `_SEND*.csv`...)**:
+   - Chỉ sinh các file tách riêng này **KHI USER YÊU CẦU TRỰC TIẾP** trong prompt (ví dụ: *"tách cho tôi file có mail sẵn"*, *"xuất file ready send"*...).
+   - Trong mọi script tự động (`crawl_*.py`, `enrich_maps_*.py`, `guess_emails_*.py`, `format_*.py`), tính năng xuất file phụ phải tắt mặc định và chỉ kích hoạt khi có cờ CLI `--export-ready`.
+
+
 
 

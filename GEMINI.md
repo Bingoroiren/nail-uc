@@ -63,7 +63,9 @@ Toàn bộ các quy trình phức tạp đã được module hóa thành các Sk
    - **Luôn đẩy công ty có Email lên đầu danh sách**: Mọi script chuẩn hóa/format đầu ra (`_formatted.csv`, `_ColdMail.csv`) BẮT BUỘC phân loại `with_email + without_email` để 100% doanh nghiệp có email nằm ngay các dòng đầu tiên, không để dòng trống mail xen kẽ phía trên.
 4. **Bật Trình Duyệt Thực Tế (`headless=False`)**: Viewport tối thiểu `1280x800` để USER quan sát trực quan tiến độ và dễ dàng xử lý Captcha khi có chuông báo `\a`.
 5. **Lưu Tăng Dần (Incremental Auto-Save) & Checkpoint**: Ghi ngay vào CSV sau mỗi vài dòng cào được (`mode='a'` kèm `flush()`) và lưu cache JSON để hỗ trợ Resume 100%, không cào lại từ đầu.
-6. **Lọc Trùng Lặp & Loại Trừ Domain Rác**: Lọc bỏ các mạng xã hội và thư bạ (`facebook`, `instagram`, `linkedin`, `google.com/maps`, `yellowpages`, `proff.no`, `localservices.be`, `goudengids.be`, `pagesdor.be`, `bizbook.be`...).
+6. **Lọc Trùng Lặp Triệt Để Trên File Chính (`2COL`) & Loại Trừ Domain Rác**:
+   - File **`[CC]_[IND4]_[SRC4]_2COL.csv`** là bản chính người dùng sử dụng trực tiếp nên **BẮT BUỘC** khử trùng lặp triệt để trước khi xuất: trùng `Công ty + Địa chỉ`, trùng `Email` (chỉ giữ 1 dòng chất lượng nhất cho mỗi email), trùng `Công ty + SĐT`, đồng thời làm sạch ký tự icon Google Maps (`\ue0c8`, `\n`) trong `Địa chỉ`.
+   - Lọc bỏ các mạng xã hội và thư bạ (`facebook`, `instagram`, `linkedin`, `google.com/maps`, `yellowpages`, `proff.no`, `localservices.be`, `goudengids.be`, `pagesdor.be`, `bizbook.be`...).
 7. **Bóc Tách Email Đa Tầng Bản Địa Hóa (Tham Khảo `crawlmail/`)**:
    - **Luôn Tham Khảo `crawlmail/`**: Tái sử dụng logic decode Cloudflare, obfuscated regex và cache domain đã giải mã.
    - **Bản Địa Hóa Theo Quốc Gia**: Sử dụng đúng từ khóa menu và subpaths của quốc gia mục tiêu (`kontakt`, `kontakt.html`, `o-nas`, `impressum`, `kontakt-oss`...), bao gồm cả đuôi tĩnh `.html`, `.php`.
@@ -110,3 +112,7 @@ Toàn bộ các quy trình phức tạp đã được module hóa thành các Sk
           return any(b in n_clean for b in ['scandi standard', 'scandi-standard', 'scandi standart', 'biliarta', 'daigre'])
       ```
     - Mọi script đọc dữ liệu, làm giàu Google Maps (`enrich_maps_*.py`) và chuẩn hóa đầu ra (`consolidate_*.py`, format Cold Mail) **BẮT BUỘC** loại trừ tự động các công ty này ra khỏi danh sách kết nối.
+13. **KHÔNG Tự Ý Sinh File Phụ `ONLY_EMAILS_READY` / `READY` / `GUESSED_ONLY` Khi Không Được Yêu Cầu**:
+    - Mặc định mọi quy trình cào / làm giàu / format / đoán mail **CHỈ xuất tệp chính `[CC]_[IND4]_[SRC4]_2COL.csv`** ở thư mục gốc (cùng bản lưu `0RAW` / `1ENR` trong thư mục lưu trữ `archive/` hoặc `csdl_mlt/`).
+    - **TUYỆT ĐỐI KHÔNG tự ý sinh thêm** các file phụ tách riêng dạng `*_ONLY_EMAILS_READY.csv`, `*_READY*.csv`, `*_GUESSED_ONLY.csv`, `*_SEND*.csv` nếu người dùng không yêu cầu trực tiếp trong prompt (trong script Python chỉ cho phép tạo khi truyền cờ tùy chọn như `--export-ready`).
+
